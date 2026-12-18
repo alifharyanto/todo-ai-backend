@@ -6,7 +6,8 @@ export type AiTaskKind =
   | 'title'
   | 'reminders'
   | 'analyze'
-  | 'extract';
+  | 'extract'
+  | 'search_decide';
 
 export type AiPart =
   | { type: 'text'; text: string }

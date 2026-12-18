@@ -11,14 +11,71 @@ import {
 
 export const DEFAULT_TODO_CATEGORIES = ['Kuliah', 'Kerja', 'Pribadi'] as const;
 
+export type AiLanguageStyle = 'seimbang' | 'formal' | 'santai' | 'ringkas' | 'suportif';
+export type AiEmojiLevel = 'tidak_ada' | 'sedikit' | 'banyak';
+
+export interface AiPersonalization {
+  aiName: string;
+  languageStyle: AiLanguageStyle;
+  emojiLevel: AiEmojiLevel;
+  customPrompt: string;
+  importedMemory: string;
+}
+
+export const DEFAULT_AI_PERSONALIZATION: AiPersonalization = {
+  aiName: 'FX Intelligence',
+  languageStyle: 'seimbang',
+  emojiLevel: 'tidak_ada',
+  customPrompt: '',
+  importedMemory: '',
+};
+
+export function normalizeAiPersonalization(raw: unknown): AiPersonalization {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_AI_PERSONALIZATION };
+  }
+  const obj = raw as Record<string, unknown>;
+  const aiName =
+    typeof obj.aiName === 'string' && obj.aiName.trim().length > 0
+      ? obj.aiName.trim().slice(0, 40)
+      : DEFAULT_AI_PERSONALIZATION.aiName;
+  const languageStyle: AiLanguageStyle =
+    obj.languageStyle === 'formal' ||
+    obj.languageStyle === 'santai' ||
+    obj.languageStyle === 'ringkas' ||
+    obj.languageStyle === 'suportif' ||
+    obj.languageStyle === 'seimbang'
+      ? obj.languageStyle
+      : DEFAULT_AI_PERSONALIZATION.languageStyle;
+  const emojiLevel: AiEmojiLevel =
+    obj.emojiLevel === 'tidak_ada' ||
+    obj.emojiLevel === 'sedikit' ||
+    obj.emojiLevel === 'banyak'
+      ? obj.emojiLevel
+      : DEFAULT_AI_PERSONALIZATION.emojiLevel;
+  const customPrompt =
+    typeof obj.customPrompt === 'string' ? obj.customPrompt.trim().slice(0, 1500) : '';
+  const importedMemory =
+    typeof obj.importedMemory === 'string' ? obj.importedMemory.trim().slice(0, 4000) : '';
+
+  return {
+    aiName,
+    languageStyle,
+    emojiLevel,
+    customPrompt,
+    importedMemory,
+  };
+}
+
 export interface UserContextInfo {
   timezone: string;
   firstName: string;
+  aiPersonalization: AiPersonalization;
 }
 
 export async function getUserContextInfo(userId: string): Promise<UserContextInfo> {
   const rows = await sql`
-    SELECT full_name, timezone
+    SELECT full_name, timezone, ai_preferences
     FROM users
     WHERE id = ${userId}::uuid
     LIMIT 1
@@ -27,7 +84,8 @@ export async function getUserContextInfo(userId: string): Promise<UserContextInf
   const fullName = String(rows[0]?.full_name ?? 'Teman').trim();
   const firstName = fullName.split(/\s+/)[0] || 'Teman';
   const timezone = String(rows[0]?.timezone ?? 'Asia/Jakarta');
-  return { timezone, firstName };
+  const aiPersonalization = normalizeAiPersonalization(rows[0]?.ai_preferences);
+  return { timezone, firstName, aiPersonalization };
 }
 
 /**

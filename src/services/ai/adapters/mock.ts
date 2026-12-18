@@ -179,6 +179,15 @@ export function buildMockResponse(
         },
       ],
     });
+  } else if (taskKind === 'search_decide' || sys.includes('pencarian web')) {
+    const lower = userText.toLowerCase();
+    const needs = /(presiden|berita|terkini|terbaru|cuaca|kurs|harga|siapa\s+.*\s+sekarang)/.test(
+      lower,
+    );
+    text = JSON.stringify({
+      needSearch: needs,
+      query: needs ? userText.slice(0, 100) : null,
+    });
   } else if (taskKind === 'title' || sys.includes('judul percakapan')) {
     const words = userText
       .replace(/[^\p{L}\p{N}\s]/gu, ' ')

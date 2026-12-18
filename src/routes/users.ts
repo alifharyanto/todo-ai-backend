@@ -8,6 +8,10 @@ import {
 } from '../lib/crypto';
 import { fail, ok, validateJson } from '../lib/response';
 import { requireAuth } from '../middleware/auth';
+import {
+  DEFAULT_AI_PERSONALIZATION,
+  normalizeAiPersonalization,
+} from '../services/todoContext';
 import { serializeUser } from './auth';
 import type { AppEnv } from '../types/hono';
 
@@ -63,6 +67,29 @@ const changePasswordSchema = z.object({
 const deleteAccountSchema = z.object({
   password: z.string().max(72).optional(),
   confirm: z.string().optional(),
+});
+
+const personalizationSchema = z.object({
+  aiName: z
+    .string()
+    .trim()
+    .min(1, 'Nama AI wajib diisi.')
+    .max(40, 'Nama AI maksimal 40 karakter.')
+    .optional(),
+  languageStyle: z
+    .enum(['seimbang', 'formal', 'santai', 'ringkas', 'suportif'])
+    .optional(),
+  emojiLevel: z.enum(['tidak_ada', 'sedikit', 'banyak']).optional(),
+  customPrompt: z
+    .string()
+    .trim()
+    .max(1500, 'Custom prompt maksimal 1500 karakter.')
+    .optional(),
+  importedMemory: z
+    .string()
+    .trim()
+    .max(4000, 'Memori impor maksimal 4000 karakter.')
+    .optional(),
 });
 
 const users = new Hono<AppEnv>();
@@ -197,6 +224,82 @@ users.post('/me/change-password', validateJson(changePasswordSchema), async (c) 
     return fail(c, 500, 'CHANGE_PASSWORD_FAILED', 'Gagal mengubah password.');
   }
 });
+
+// GET /api/v1/users/me/personalization
+users.get('/me/personalization', async (c) => {
+  const userId = c.get('userId');
+
+  try {
+    const rows = await sql`
+      SELECT ai_preferences
+      FROM users
+      WHERE id = ${userId}::uuid
+      LIMIT 1
+    `;
+
+    if (rows.length === 0) {
+      return fail(c, 404, 'USER_NOT_FOUND', 'Pengguna tidak ditemukan.');
+    }
+
+    return ok(c, normalizeAiPersonalization(rows[0].ai_preferences));
+  } catch (err) {
+    console.error('[GetPersonalizationError]', err);
+    return fail(
+      c,
+      500,
+      'GET_PERSONALIZATION_FAILED',
+      'Gagal mengambil pengaturan personalisasi AI.',
+    );
+  }
+});
+
+// PATCH /api/v1/users/me/personalization
+users.patch(
+  '/me/personalization',
+  validateJson(personalizationSchema),
+  async (c) => {
+    const userId = c.get('userId');
+    const body = c.req.valid('json');
+
+    try {
+      const rows = await sql`
+        SELECT ai_preferences
+        FROM users
+        WHERE id = ${userId}::uuid
+        LIMIT 1
+      `;
+
+      if (rows.length === 0) {
+        return fail(c, 404, 'USER_NOT_FOUND', 'Pengguna tidak ditemukan.');
+      }
+
+      const current = normalizeAiPersonalization(rows[0].ai_preferences);
+      const next = normalizeAiPersonalization({
+        aiName: body.aiName ?? current.aiName ?? DEFAULT_AI_PERSONALIZATION.aiName,
+        languageStyle: body.languageStyle ?? current.languageStyle,
+        emojiLevel: body.emojiLevel ?? current.emojiLevel,
+        customPrompt: body.customPrompt ?? current.customPrompt,
+        importedMemory: body.importedMemory ?? current.importedMemory,
+      });
+
+      await sql`
+        UPDATE users
+        SET ai_preferences = ${JSON.stringify(next)}::jsonb, updated_at = NOW()
+        WHERE id = ${userId}::uuid
+      `;
+
+      return ok(c, next);
+    } catch (err) {
+      console.error('[UpdatePersonalizationError]', err);
+      return fail(
+        c,
+        500,
+        'UPDATE_PERSONALIZATION_FAILED',
+        'Gagal menyimpan pengaturan personalisasi AI.',
+      );
+    }
+  },
+);
 
 // DELETE /api/v1/users/me
 users.delete('/me', validateJson(deleteAccountSchema), async (c) => {

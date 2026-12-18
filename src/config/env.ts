@@ -72,6 +72,10 @@ const envSchema = z.object({
   AI_FALLBACK_ENDPOINT: z.string().optional().default(''),
   AI_FALLBACK_MODEL: z.string().optional().default(''),
   AI_FALLBACK_API_KEY: z.string().optional().default(''),
+
+  WEB_SEARCH_ENABLED: booleanStringSchema,
+  TAVILY_API_KEY: z.string().optional().default(''),
+  SERPER_API_KEY: z.string().optional().default(''),
 });
 
 export type EnvConfig = z.infer<typeof envSchema>;

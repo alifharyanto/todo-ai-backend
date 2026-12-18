@@ -30,6 +30,7 @@ import {
   ensureAndListUserCategories,
   getUserContextInfo,
 } from '../services/todoContext';
+import { augmentPromptWithWebSearchIfNeeded } from '../services/webSearch';
 import type { AppEnv } from '../types/hono';
 
 const uuidParamSchema = z.object({
@@ -196,7 +197,10 @@ function makeSnippet(text: string, query: string): string | null {
   return `${prefix}${clean.slice(start, end)}${suffix}`;
 }
 
-async function resolveUnifiedSystemPrompt(userId: string): Promise<string> {
+async function resolveUnifiedSystemPrompt(userId: string): Promise<{
+  systemPrompt: string;
+  nowReadableText: string;
+}> {
   const now = new Date();
   const [userCtx, categories, todos] = await Promise.all([
     getUserContextInfo(userId),
@@ -204,14 +208,18 @@ async function resolveUnifiedSystemPrompt(userId: string): Promise<string> {
     buildTodosContext(userId, undefined, now),
   ]);
 
-  return buildUnifiedChatPrompt({
+  const nowReadableText = nowReadable(now, userCtx.timezone);
+  const systemPrompt = buildUnifiedChatPrompt({
     todos,
     categories: categories.map((c) => c.name),
     nowIso: now.toISOString(),
-    nowReadable: nowReadable(now, userCtx.timezone),
+    nowReadable: nowReadableText,
     timezone: userCtx.timezone,
     firstName: userCtx.firstName,
+    personalization: userCtx.aiPersonalization,
   });
+
+  return { systemPrompt, nowReadableText };
 }
 
 function buildCurrentAiMessage(
@@ -259,7 +267,7 @@ async function tryGenerateConversationTitle(firstMessage: string): Promise<strin
       system: getTitleGeneratorPrompt(),
       messages: [{ role: 'user', content: firstMessage.slice(0, 500) }],
       temperature: 0.2,
-      maxOutputTokens: 48,
+      maxOutputTokens: 300,
       taskKind: 'title',
     });
     return cleanGeneratedTitle(res.text);
@@ -580,12 +588,18 @@ chat.post(
         buildCurrentAiMessage(body.content, body.attachments),
       ];
 
-      const systemPrompt = await resolveUnifiedSystemPrompt(userId);
+      const { systemPrompt, nowReadableText } = await resolveUnifiedSystemPrompt(userId);
 
       if (!body.stream) {
+        const finalSystemPrompt = await augmentPromptWithWebSearchIfNeeded({
+          systemPrompt,
+          userText: body.content,
+          nowReadable: nowReadableText,
+        });
+
         const [aiResult, generatedTitle] = await Promise.all([
           generate({
-            system: systemPrompt,
+            system: finalSystemPrompt,
             messages: aiMessages,
             taskKind: 'chat',
           }),
@@ -685,8 +699,23 @@ chat.post(
         let finalModel = '';
 
         try {
+          const finalSystemPrompt = await augmentPromptWithWebSearchIfNeeded({
+            systemPrompt,
+            userText: body.content,
+            nowReadable: nowReadableText,
+            signal: abortController.signal,
+            onSearching: async (query) => {
+              if (!abortController.signal.aborted) {
+                await sse.writeSSE({
+                  event: 'status',
+                  data: JSON.stringify({ phase: 'searching_web', query }),
+                });
+              }
+            },
+          });
+
           for await (const event of generateStream(
-            { system: systemPrompt, messages: aiMessages, taskKind: 'chat' },
+            { system: finalSystemPrompt, messages: aiMessages, taskKind: 'chat' },
             { signal: abortController.signal },
           )) {
             if (abortController.signal.aborted) break;
@@ -1201,11 +1230,20 @@ chat.post(
         content: String(row.content),
       }));
 
-      const systemPrompt = await resolveUnifiedSystemPrompt(userId);
+      const { systemPrompt, nowReadableText } = await resolveUnifiedSystemPrompt(userId);
+      const lastUserText = String(
+        [...aiMessages].reverse().find((m) => m.role === 'user')?.content ?? '',
+      );
 
       if (!body.stream) {
+        const finalSystemPrompt = await augmentPromptWithWebSearchIfNeeded({
+          systemPrompt,
+          userText: lastUserText,
+          nowReadable: nowReadableText,
+        });
+
         const aiResult = await generate({
-          system: systemPrompt,
+          system: finalSystemPrompt,
           messages: aiMessages,
           taskKind: 'chat',
         });
@@ -1270,8 +1308,23 @@ chat.post(
         let completedNormally = false;
 
         try {
+          const finalSystemPrompt = await augmentPromptWithWebSearchIfNeeded({
+            systemPrompt,
+            userText: lastUserText,
+            nowReadable: nowReadableText,
+            signal: abortController.signal,
+            onSearching: async (query) => {
+              if (!abortController.signal.aborted) {
+                await sse.writeSSE({
+                  event: 'status',
+                  data: JSON.stringify({ phase: 'searching_web', query }),
+                });
+              }
+            },
+          });
+
           for await (const event of generateStream(
-            { system: systemPrompt, messages: aiMessages, taskKind: 'chat' },
+            { system: finalSystemPrompt, messages: aiMessages, taskKind: 'chat' },
             { signal: abortController.signal },
           )) {
             if (abortController.signal.aborted) break;

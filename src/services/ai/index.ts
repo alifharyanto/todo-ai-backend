@@ -110,6 +110,33 @@ function mapProviderHttpError(status: number, retryAfterHeader: string | null): 
   );
 }
 
+async function readSafeProviderErrorDetail(response: Response): Promise<string> {
+  try {
+    const raw = await response.text();
+    if (!raw) return '';
+    const parsed = JSON.parse(raw) as {
+      error?: { message?: unknown; type?: unknown; code?: unknown };
+      message?: unknown;
+    };
+    const msg =
+      typeof parsed.error?.message === 'string'
+        ? parsed.error.message
+        : typeof parsed.message === 'string'
+          ? parsed.message
+          : '';
+    const code =
+      typeof parsed.error?.code === 'string'
+        ? parsed.error.code
+        : typeof parsed.error?.type === 'string'
+          ? parsed.error.type
+          : '';
+    const combined = [code, msg].filter(Boolean).join(': ');
+    return combined.slice(0, 300);
+  } catch {
+    return '';
+  }
+}
+
 function shouldFallback(err: unknown): boolean {
   if (err instanceof AppError) {
     return (
@@ -179,7 +206,10 @@ async function callSingleProvider(
     });
 
     if (!response.ok) {
-      console.error(`[AI:${cfg.format}] HTTP ${response.status}`);
+      const detail = await readSafeProviderErrorDetail(response);
+      console.error(
+        `[AI:${cfg.format}] HTTP ${response.status}${detail ? ` - ${detail}` : ''}`,
+      );
       throw mapProviderHttpError(
         response.status,
         response.headers.get('retry-after'),
@@ -255,7 +285,10 @@ async function* streamSingleProvider(
     });
 
     if (!response.ok || !response.body) {
-      console.error(`[AIStream:${cfg.format}] HTTP ${response.status}`);
+      const detail = await readSafeProviderErrorDetail(response);
+      console.error(
+        `[AIStream:${cfg.format}] HTTP ${response.status}${detail ? ` - ${detail}` : ''}`,
+      );
       throw mapProviderHttpError(
         response.status,
         response.headers.get('retry-after'),
