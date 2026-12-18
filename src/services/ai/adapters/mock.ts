@@ -179,6 +179,21 @@ export function buildMockResponse(
         },
       ],
     });
+  } else if (taskKind === 'shortcuts' || sys.includes('rekomendasi shortcut')) {
+    text = JSON.stringify({
+      shortcuts: [
+        {
+          label: 'Tugas mana yang paling prioritas hari ini?',
+          prompt: 'Tugas mana yang paling prioritas untuk kukerjakan hari ini?',
+          icon: 'bolt',
+        },
+        {
+          label: 'Ringkas jadwal besok',
+          prompt: 'Ringkas jadwal dan tugasku untuk besok.',
+          icon: 'calendar-days',
+        },
+      ],
+    });
   } else if (taskKind === 'search_decide' || sys.includes('pencarian web')) {
     const lower = userText.toLowerCase();
     const needs = /(presiden|berita|terkini|terbaru|cuaca|kurs|harga|siapa\s+.*\s+sekarang)/.test(

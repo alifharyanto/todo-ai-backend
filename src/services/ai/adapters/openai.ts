@@ -69,8 +69,15 @@ export const openaiAdapter: AiAdapter = {
       body.stream_options = { include_usage: true };
     }
 
-    if (input.responseFormat === 'json') {
+    // Model reasoning (seperti gpt-oss / deepseek-r1 / qwq) sering memicu json_validate_failed di Groq
+    // bila response_format json_object dipaksakan; prompt & stripJsonFence di backend sudah menangani JSON-nya.
+    const isReasoningModel = /gpt-oss|deepseek-r1|qwq/i.test(cfg.model);
+    if (input.responseFormat === 'json' && !isReasoningModel) {
       body.response_format = { type: 'json_object' };
+    }
+
+    if (input.fastMode && /gpt-oss/i.test(cfg.model)) {
+      body.reasoning_effort = 'low';
     }
 
     return {

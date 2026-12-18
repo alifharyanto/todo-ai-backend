@@ -7,7 +7,8 @@ export type AiTaskKind =
   | 'reminders'
   | 'analyze'
   | 'extract'
-  | 'search_decide';
+  | 'search_decide'
+  | 'shortcuts';
 
 export type AiPart =
   | { type: 'text'; text: string }
@@ -25,6 +26,7 @@ export interface AiGenerateInput {
   temperature?: number;
   maxOutputTokens?: number;
   responseFormat?: 'text' | 'json';
+  fastMode?: boolean;
   /** Metadata internal HANYA untuk adapter mock; diabaikan oleh provider asli. */
   taskKind?: AiTaskKind;
 }

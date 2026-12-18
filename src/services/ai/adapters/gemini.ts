@@ -74,6 +74,10 @@ export const geminiAdapter: AiAdapter = {
       generationConfig.responseMimeType = 'application/json';
     }
 
+    if (input.fastMode && /2\.5|3\.|thinking/i.test(cfg.model)) {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    }
+
     const body: Record<string, unknown> = {
       contents,
       generationConfig,

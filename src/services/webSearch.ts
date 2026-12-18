@@ -22,7 +22,17 @@ export interface WebSearchDecision {
 }
 
 const TRIVIAL_MESSAGE_REGEX =
-  /^(hai|halo|hi|hello|hey|p|tes|test|pagi|siang|sore|malam|oke|ok|siap|sip|makasih|terima\s*kasih|thanks|thank\s*you|baik|noted)[!?.~\s]*$/i;
+  /^(hai|halo|hi|hello|hey|p|tes|test|pagi|siang|sore|malam|selamat\s+(pagi|siang|sore|malam)|apa\s+kabar(\s+kamu)?|gimana\s+kabar(mu|nya)?|kabar\s+baik|lagi\s+(apa|ngapain)|kamu\s+siapa|siapa\s+kamu|oke|ok|siap|sip|makasih|terima\s*kasih|thanks|thank\s*you|baik|noted|mantap|keren|wkwk+|haha+)[!?.~\s]*$/i;
+
+/**
+ * Menandai pesan obrolan ringan/sapaan singkat yang tidak perlu proses berpikir berat
+ * maupun pengecekan pencarian internet.
+ */
+export function isSimpleCasualPrompt(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length < 6) return true;
+  return TRIVIAL_MESSAGE_REGEX.test(trimmed);
+}
 
 export function extractUserTextForSearch(
   content: string | AiPart[] | undefined,
@@ -73,11 +83,7 @@ export async function decideIfNeedsWebSearch(
   }
 
   const trimmed = userText.trim();
-  if (
-    trimmed.length < 6 ||
-    TRIVIAL_MESSAGE_REGEX.test(trimmed) ||
-    signal?.aborted
-  ) {
+  if (isSimpleCasualPrompt(trimmed) || signal?.aborted) {
     return { needSearch: false, query: null };
   }
 
@@ -102,6 +108,7 @@ export async function decideIfNeedsWebSearch(
         temperature: 0,
         maxOutputTokens: 120,
         responseFormat: 'json',
+        fastMode: true,
         taskKind: 'search_decide',
       },
       { signal: decisionCtrl.signal },

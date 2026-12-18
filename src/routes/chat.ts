@@ -21,9 +21,9 @@ import { requireAuth } from '../middleware/auth.js';
 import { enforceDailyAiLimit, generate, generateStream } from '../services/ai/index.js';
 import type { AiMessage, AiPart } from '../services/ai/types.js';
 import {
-  extractProposedTodosFromText,
+  extractActionFromText,
   TaskmateActionStreamFilter,
-  type ProposeTodosActionMeta,
+  type ChatMessageActionMeta,
 } from '../services/chatActions.js';
 import {
   buildTodosContext,
@@ -32,6 +32,7 @@ import {
 } from '../services/todoContext.js';
 import {
   augmentPromptWithWebSearchIfNeeded,
+  isSimpleCasualPrompt,
   type WebSearchSourceMeta,
 } from '../services/webSearch.js';
 import type { AppEnv } from '../types/hono.js';
@@ -201,7 +202,7 @@ function makeSnippet(text: string, query: string): string | null {
 }
 
 function buildAssistantMetaJson(
-  actionMeta: ProposeTodosActionMeta | null,
+  actionMeta: ChatMessageActionMeta | null,
   sources: WebSearchSourceMeta[],
 ): string | null {
   const payload: Record<string, unknown> = {};
@@ -281,6 +282,7 @@ async function tryGenerateConversationTitle(firstMessage: string): Promise<strin
       messages: [{ role: 'user', content: firstMessage.slice(0, 500) }],
       temperature: 0.2,
       maxOutputTokens: 300,
+      fastMode: true,
       taskKind: 'title',
     });
     return cleanGeneratedTitle(res.text);
@@ -602,6 +604,7 @@ chat.post(
       ];
 
       const { systemPrompt, nowReadableText } = await resolveUnifiedSystemPrompt(userId);
+      const isSimplePrompt = isSimpleCasualPrompt(body.content);
 
       if (!body.stream) {
         const { systemPrompt: finalSystemPrompt, sources } =
@@ -615,15 +618,13 @@ chat.post(
           generate({
             system: finalSystemPrompt,
             messages: aiMessages,
+            fastMode: isSimplePrompt,
             taskKind: 'chat',
           }),
           titlePromise,
         ]);
 
-        const { cleanText, todos } = extractProposedTodosFromText(aiResult.text);
-        const actionMeta: ProposeTodosActionMeta | null = todos
-          ? { type: 'propose_todos', status: 'pending', todos }
-          : null;
+        const { cleanText, action: actionMeta } = extractActionFromText(aiResult.text);
         const metaJson = buildAssistantMetaJson(actionMeta, sources);
 
         const assistantMsgRows = await sql`
@@ -738,14 +739,12 @@ chat.post(
                 }
               },
               onAnalyzing: async (didSearch) => {
-                if (!abortController.signal.aborted) {
+                if (didSearch && !abortController.signal.aborted) {
                   await sse.writeSSE({
                     event: 'status',
                     data: JSON.stringify({
                       phase: 'analyzing',
-                      detail: didSearch
-                        ? 'Menganalisa hasil pencarian & menyusun jawaban...'
-                        : 'Menganalisa & menyusun jawaban...',
+                      detail: 'Menganalisa hasil pencarian & menyusun jawaban...',
                     }),
                   });
                 }
@@ -753,7 +752,12 @@ chat.post(
             });
 
           for await (const event of generateStream(
-            { system: finalSystemPrompt, messages: aiMessages, taskKind: 'chat' },
+            {
+              system: finalSystemPrompt,
+              messages: aiMessages,
+              fastMode: isSimplePrompt,
+              taskKind: 'chat',
+            },
             { signal: abortController.signal },
           )) {
             if (abortController.signal.aborted) break;
@@ -770,7 +774,8 @@ chat.post(
               completedNormally = true;
               finalModel = event.model;
 
-              const { remainingText, cleanText, todos } = streamFilter.finalize();
+              const { remainingText, cleanText, action: actionMeta } =
+                streamFilter.finalize();
               if (remainingText.length > 0) {
                 await sse.writeSSE({
                   event: 'delta',
@@ -778,9 +783,6 @@ chat.post(
                 });
               }
 
-              const actionMeta: ProposeTodosActionMeta | null = todos
-                ? { type: 'propose_todos', status: 'pending', todos }
-                : null;
               const metaJson = buildAssistantMetaJson(actionMeta, sources);
 
               const savedRows = await sql`
@@ -817,12 +819,21 @@ chat.post(
               if (actionMeta) {
                 await sse.writeSSE({
                   event: 'action',
-                  data: JSON.stringify({
-                    messageId: assistantMessageId,
-                    type: actionMeta.type,
-                    status: actionMeta.status,
-                    todos: actionMeta.todos,
-                  }),
+                  data: JSON.stringify(
+                    actionMeta.type === 'propose_todos'
+                      ? {
+                          messageId: assistantMessageId,
+                          type: actionMeta.type,
+                          status: actionMeta.status,
+                          todos: actionMeta.todos,
+                        }
+                      : {
+                          messageId: assistantMessageId,
+                          type: actionMeta.type,
+                          status: actionMeta.status,
+                          operations: actionMeta.operations,
+                        },
+                  ),
                 });
               }
 
@@ -942,15 +953,18 @@ chat.post(
         return fail(c, 404, 'MESSAGE_NOT_FOUND', 'Pesan tidak ditemukan.');
       }
 
-      const meta = msgRows[0].meta as { action?: ProposeTodosActionMeta } | null;
+      const meta = msgRows[0].meta as { action?: ChatMessageActionMeta } | null;
       const action = meta?.action;
 
-      if (!action || action.type !== 'propose_todos') {
+      if (
+        !action ||
+        (action.type !== 'propose_todos' && action.type !== 'manage_todos')
+      ) {
         return fail(
           c,
           400,
           'NO_PENDING_ACTION',
-          'Pesan ini tidak memiliki usulan tugas.',
+          'Pesan ini tidak memiliki usulan aksi tugas.',
         );
       }
 
@@ -958,7 +972,7 @@ chat.post(
         return ok(c, {
           alreadySaved: true,
           status: 'saved',
-          savedTodoIds: action.savedTodoIds ?? [],
+          savedTodoIds: action.type === 'propose_todos' ? (action.savedTodoIds ?? []) : [],
           todos: [],
         });
       }
@@ -968,8 +982,125 @@ chat.post(
           c,
           409,
           'ACTION_ALREADY_DISMISSED',
-          'Usulan tugas ini sudah dibatalkan sebelumnya.',
+          'Usulan aksi ini sudah dibatalkan sebelumnya.',
         );
+      }
+
+      if (action.type === 'manage_todos') {
+        const allOps = action.operations;
+        const chosenOps =
+          body.selected && body.selected.length > 0
+            ? Array.from(new Set(body.selected))
+                .filter((idx) => idx >= 0 && idx < allOps.length)
+                .map((idx) => allOps[idx])
+            : allOps;
+
+        if (chosenOps.length === 0) {
+          return fail(
+            c,
+            422,
+            'NO_TODOS_SELECTED',
+            'Pilih minimal satu perubahan untuk diterapkan.',
+          );
+        }
+
+        const claimedRows = await sql`
+          UPDATE messages m
+          SET meta = jsonb_set(
+            COALESCE(m.meta, '{}'::jsonb),
+            '{action,status}',
+            '"saved"'::jsonb,
+            TRUE
+          )
+          FROM conversations c
+          WHERE m.id = ${messageId}::uuid
+            AND m.conversation_id = c.id
+            AND c.user_id = ${userId}::uuid
+            AND m.meta->'action'->>'type' = 'manage_todos'
+            AND m.meta->'action'->>'status' = 'pending'
+          RETURNING m.id
+        `;
+
+        if (claimedRows.length === 0) {
+          return ok(c, {
+            alreadySaved: true,
+            status: 'saved',
+            savedTodoIds: [],
+            todos: [],
+          });
+        }
+
+        let updatedCount = 0;
+        let deletedCount = 0;
+
+        for (const op of chosenOps) {
+          if (op.op === 'delete') {
+            const deleted = await sql`
+              DELETE FROM todos
+              WHERE id = ${op.todoId}::uuid AND user_id = ${userId}::uuid
+              RETURNING id
+            `;
+            if (deleted.length > 0) deletedCount += 1;
+            continue;
+          }
+
+          const existingRows = await sql`
+            SELECT id, title, description, deadline, deadline_has_time, category, status, completed_at
+            FROM todos
+            WHERE id = ${op.todoId}::uuid AND user_id = ${userId}::uuid
+            LIMIT 1
+          `;
+          if (existingRows.length === 0) continue;
+
+          const cur = existingRows[0];
+          const nextTitle = op.title ?? String(cur.title);
+          const nextDesc =
+            op.description !== undefined
+              ? op.description
+              : (cur.description as string | null);
+          const nextDeadline =
+            op.deadline !== undefined
+              ? op.deadline
+              : (toIsoString(cur.deadline) ?? null);
+          const nextHasTime =
+            op.deadline === null
+              ? false
+              : op.deadlineHasTime !== undefined
+                ? op.deadlineHasTime
+                : cur.deadline_has_time !== false;
+          const nextCategory = op.category ?? String(cur.category);
+          const nextStatus = op.status ?? String(cur.status);
+          const nextCompletedAt =
+            nextStatus === 'selesai'
+              ? cur.status === 'selesai'
+                ? toIsoString(cur.completed_at)
+                : new Date().toISOString()
+              : null;
+
+          await sql`
+            UPDATE todos
+            SET
+              title = ${nextTitle},
+              description = ${nextDesc},
+              deadline = ${nextDeadline},
+              deadline_has_time = ${nextHasTime},
+              category = ${nextCategory},
+              status = ${nextStatus},
+              completed_at = ${nextCompletedAt},
+              updated_at = NOW()
+            WHERE id = ${op.todoId}::uuid AND user_id = ${userId}::uuid
+          `;
+          updatedCount += 1;
+        }
+
+        return ok(c, {
+          alreadySaved: false,
+          status: 'saved',
+          updatedCount,
+          deletedCount,
+          savedTodoIds: [],
+          todos: [],
+        });
       }
 
       const allTodos = action.todos;
@@ -1049,11 +1180,14 @@ chat.post(
         const refreshed = await sql`
           SELECT meta FROM messages WHERE id = ${messageId}::uuid LIMIT 1
         `;
-        const refreshedAction = (refreshed[0]?.meta as { action?: ProposeTodosActionMeta } | null)?.action;
+        const refreshedAction = (refreshed[0]?.meta as { action?: ChatMessageActionMeta } | null)?.action;
         return ok(c, {
           alreadySaved: true,
           status: refreshedAction?.status ?? 'saved',
-          savedTodoIds: refreshedAction?.savedTodoIds ?? [],
+          savedTodoIds:
+            refreshedAction?.type === 'propose_todos'
+              ? (refreshedAction.savedTodoIds ?? [])
+              : [],
           todos: [],
         });
       }
@@ -1125,9 +1259,12 @@ chat.post(
         return fail(c, 404, 'MESSAGE_NOT_FOUND', 'Pesan tidak ditemukan.');
       }
 
-      const meta = msgRows[0].meta as { action?: ProposeTodosActionMeta } | null;
-      if (!meta?.action || meta.action.type !== 'propose_todos') {
-        return fail(c, 400, 'NO_ACTION', 'Pesan ini tidak memiliki usulan tugas.');
+      const meta = msgRows[0].meta as { action?: ChatMessageActionMeta } | null;
+      if (
+        !meta?.action ||
+        (meta.action.type !== 'propose_todos' && meta.action.type !== 'manage_todos')
+      ) {
+        return fail(c, 400, 'NO_ACTION', 'Pesan ini tidak memiliki usulan aksi tugas.');
       }
 
       if (meta.action.status === 'saved') {
@@ -1282,6 +1419,7 @@ chat.post(
       const lastUserText = String(
         [...aiMessages].reverse().find((m) => m.role === 'user')?.content ?? '',
       );
+      const isSimplePrompt = isSimpleCasualPrompt(lastUserText);
 
       if (!body.stream) {
         const { systemPrompt: finalSystemPrompt, sources } =
@@ -1294,13 +1432,11 @@ chat.post(
         const aiResult = await generate({
           system: finalSystemPrompt,
           messages: aiMessages,
+          fastMode: isSimplePrompt,
           taskKind: 'chat',
         });
 
-        const { cleanText, todos } = extractProposedTodosFromText(aiResult.text);
-        const actionMeta: ProposeTodosActionMeta | null = todos
-          ? { type: 'propose_todos', status: 'pending', todos }
-          : null;
+        const { cleanText, action: actionMeta } = extractActionFromText(aiResult.text);
         const metaJson = buildAssistantMetaJson(actionMeta, sources);
 
         const savedRows = await sql`
@@ -1382,14 +1518,12 @@ chat.post(
                 }
               },
               onAnalyzing: async (didSearch) => {
-                if (!abortController.signal.aborted) {
+                if (didSearch && !abortController.signal.aborted) {
                   await sse.writeSSE({
                     event: 'status',
                     data: JSON.stringify({
                       phase: 'analyzing',
-                      detail: didSearch
-                        ? 'Menganalisa hasil pencarian & menyusun jawaban...'
-                        : 'Menganalisa & menyusun jawaban...',
+                      detail: 'Menganalisa hasil pencarian & menyusun jawaban...',
                     }),
                   });
                 }
@@ -1397,7 +1531,12 @@ chat.post(
             });
 
           for await (const event of generateStream(
-            { system: finalSystemPrompt, messages: aiMessages, taskKind: 'chat' },
+            {
+              system: finalSystemPrompt,
+              messages: aiMessages,
+              fastMode: isSimplePrompt,
+              taskKind: 'chat',
+            },
             { signal: abortController.signal },
           )) {
             if (abortController.signal.aborted) break;
@@ -1412,7 +1551,8 @@ chat.post(
               }
             } else if (event.type === 'done') {
               completedNormally = true;
-              const { remainingText, cleanText, todos } = streamFilter.finalize();
+              const { remainingText, cleanText, action: actionMeta } =
+                streamFilter.finalize();
               if (remainingText.length > 0) {
                 await sse.writeSSE({
                   event: 'delta',
@@ -1420,9 +1560,6 @@ chat.post(
                 });
               }
 
-              const actionMeta: ProposeTodosActionMeta | null = todos
-                ? { type: 'propose_todos', status: 'pending', todos }
-                : null;
               const metaJson = buildAssistantMetaJson(actionMeta, sources);
 
               const savedRows = await sql`
@@ -1459,12 +1596,21 @@ chat.post(
               if (actionMeta) {
                 await sse.writeSSE({
                   event: 'action',
-                  data: JSON.stringify({
-                    messageId: assistantMessageId,
-                    type: actionMeta.type,
-                    status: actionMeta.status,
-                    todos: actionMeta.todos,
-                  }),
+                  data: JSON.stringify(
+                    actionMeta.type === 'propose_todos'
+                      ? {
+                          messageId: assistantMessageId,
+                          type: actionMeta.type,
+                          status: actionMeta.status,
+                          todos: actionMeta.todos,
+                        }
+                      : {
+                          messageId: assistantMessageId,
+                          type: actionMeta.type,
+                          status: actionMeta.status,
+                          operations: actionMeta.operations,
+                        },
+                  ),
                 });
               }
 

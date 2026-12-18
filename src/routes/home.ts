@@ -8,7 +8,10 @@ import { dayPart, formatLocalYmd, nowReadable } from '../lib/relativeDate.js';
 import { AppError, ok } from '../lib/response.js';
 import { requireAuth } from '../middleware/auth.js';
 import { generate } from '../services/ai/index.js';
-import { getUserContextInfo } from '../services/todoContext.js';
+import {
+  buildTodosContext,
+  getUserContextInfo,
+} from '../services/todoContext.js';
 import type { AppEnv } from '../types/hono.js';
 
 const greetingsSchema = z.object({
@@ -20,6 +23,28 @@ const greetingsSchema = z.object({
       }),
     )
     .length(20),
+});
+
+const shortcutIconSchema = z.enum([
+  'bolt',
+  'wand-magic-sparkles',
+  'clock',
+  'list-check',
+  'calendar-days',
+  'lightbulb',
+  'square-plus',
+]);
+
+const shortcutsResponseSchema = z.object({
+  shortcuts: z
+    .array(
+      z.object({
+        label: z.string().trim().min(1).max(60),
+        prompt: z.string().trim().min(1).max(160),
+        icon: shortcutIconSchema.optional().default('lightbulb'),
+      }),
+    )
+    .max(6),
 });
 
 function hasMarkdownSyntax(text: string): boolean {
@@ -144,6 +169,76 @@ home.get('/greetings', async (c) => {
       greetings: FALLBACK_GREETINGS,
       source: 'fallback' as const,
     });
+  }
+});
+
+// GET /api/v1/home/shortcuts (rekomendasi dinamis dari AI: jumlah bebas 0-6, boleh kosong)
+home.get('/shortcuts', async (c) => {
+  const userId = c.get('userId');
+
+  try {
+    await enforceRateLimit({
+      keyPrefix: 'home:shortcuts',
+      identifier: userId,
+      maxAttempts: 30,
+      windowMinutes: 60,
+    });
+
+    const now = new Date();
+    const { timezone, firstName } = await getUserContextInfo(userId);
+    const todos = await buildTodosContext(userId, timezone, now);
+
+    const systemPrompt = [
+      'Kamu membuat rekomendasi shortcut tombol cepat untuk layar beranda aplikasi asisten AI pribadi (FX Intelligence).',
+      `Waktu saat ini: ${nowReadable(now, timezone)} (${timezone}), bagian hari: ${dayPart(now, timezone)}.`,
+      `Nama pengguna: ${firstName}.`,
+      `Daftar tugas pengguna saat ini (JSON):\n${JSON.stringify(todos.slice(0, 15))}`,
+      '',
+      'ATURAN:',
+      '- Tentukan SENDIRI berapa banyak shortcut yang paling relevan saat ini (boleh 0 item alias kosong [], atau 1 sampai 6 item — tidak perlu dipaksakan penuh).',
+      '- Jika daftar tugas kosong, boleh berikan 0 item atau 1-3 shortcut ringan yang relevan dengan waktu hari ini.',
+      '- Jika ada tugas mendesak/terlewat/hari ini, buat shortcut yang kontekstual dengan tugas tersebut.',
+      '- Setiap shortcut harus berupa kalimat siap kirim langsung ke AI saat diklik (jangan kalimat menggantung berakhiran titik dua).',
+      '- Tanpa emoji, tanpa Markdown.',
+      '- Nilai icon hanya boleh salah satu dari: bolt | wand-magic-sparkles | clock | list-check | calendar-days | lightbulb | square-plus.',
+      '- Balas HANYA JSON valid: {"shortcuts":[{"label":"teks singkat maks 55 karakter","prompt":"perintah atau pertanyaan lengkap maks 140 karakter","icon":"..."}]}',
+    ].join('\n');
+
+    try {
+      const aiRes = await generate({
+        system: systemPrompt,
+        messages: [{ role: 'user', content: 'Buat rekomendasi shortcut saat ini.' }],
+        temperature: 0.85,
+        maxOutputTokens: 500,
+        responseFormat: 'json',
+        taskKind: 'shortcuts',
+      });
+
+      const parsedJson = JSON.parse(stripJsonFence(aiRes.text)) as unknown;
+      const validated = shortcutsResponseSchema.safeParse(parsedJson);
+      if (!validated.success) {
+        return ok(c, { shortcuts: [], source: 'fallback' as const });
+      }
+
+      const cleanShortcuts = validated.data.shortcuts
+        .filter((s) => !hasMarkdownSyntax(s.label))
+        .map((s) => ({
+          label: s.label.replace(/\s+/g, ' ').trim().slice(0, 55),
+          prompt: s.prompt.replace(/\s+/g, ' ').trim().slice(0, 140),
+          icon: s.icon,
+        }));
+
+      return ok(c, {
+        shortcuts: cleanShortcuts,
+        source: 'ai' as const,
+      });
+    } catch {
+      return ok(c, { shortcuts: [], source: 'fallback' as const });
+    }
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    console.error('[HomeShortcutsError]', err);
+    return ok(c, { shortcuts: [], source: 'fallback' as const });
   }
 });
 
