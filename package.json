@@ -5,7 +5,8 @@
   "main": "index.js",
   "scripts": {
     "build": "echo 'No build step needed'",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "db:push": "tsx src/migrate.ts"
   },
   "keywords": [],
   "author": "",
@@ -13,13 +14,21 @@
   "type": "module",
   "dependencies": {
     "@hono/node-server": "^2.1.13",
+    "@hono/zod-validator": "^0.9.1",
     "@neondatabase/serverless": "^1.2.2",
+    "bcryptjs": "^3.0.3",
     "dotenv": "^18.0.10",
-    "hono": "^5.0.3"
+    "hono": "^5.0.3",
+    "jose": "^6.3.1",
+    "nodemailer": "^10.6.7",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
     "@types/node": "^26.6.12",
+    "@types/nodemailer": "^8.0.2",
     "tsx": "^4.23.16",
+    "typescript": "^7.1.2",
     "vercel": "^69.5.0"
   }
 }
