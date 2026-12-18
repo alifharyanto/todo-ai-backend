@@ -1,5 +1,5 @@
 import nodemailer from 'nodemailer';
-import { getEnv } from '../config/env';
+import { getEnv } from '../config/env.js';
 
 export interface SendResetEmailOptions {
   to: string;

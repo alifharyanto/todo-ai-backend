@@ -1,10 +1,10 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { sql } from '../db';
-import { fail, ok, toIsoString, validateJson, validateParam } from '../lib/response';
-import { requireAuth } from '../middleware/auth';
-import { ensureAndListUserCategories } from '../services/todoContext';
-import type { AppEnv } from '../types/hono';
+import { sql } from '../db.js';
+import { fail, ok, toIsoString, validateJson, validateParam } from '../lib/response.js';
+import { requireAuth } from '../middleware/auth.js';
+import { ensureAndListUserCategories } from '../services/todoContext.js';
+import type { AppEnv } from '../types/hono.js';
 
 const createCategorySchema = z.object({
   name: z

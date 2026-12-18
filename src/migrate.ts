@@ -2,7 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { sql } from './db';
+import { sql } from './db.js';
 
 interface MigrationEntry {
   key: string;

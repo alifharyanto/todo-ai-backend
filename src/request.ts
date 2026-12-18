@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { MiddlewareHandler } from 'hono';
-import { getEnv, getExtraAllowedOrigins } from './config/env';
+import { getEnv, getExtraAllowedOrigins } from './config/env.js';
 
 // Isi URL frontend yang diizinkan mengakses API dari browser di sini
 export const URL_PERMISSIONS: string[] = [

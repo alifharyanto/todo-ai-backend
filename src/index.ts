@@ -1,24 +1,24 @@
 import { Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { secureHeaders } from 'hono/secure-headers';
-import { getEnv } from './config/env';
+import { getEnv } from './config/env.js';
 import {
   fail,
   handleGlobalError,
   handleNotFound,
   ok,
-} from './lib/response';
-import { requestGuard } from './request';
-import aiRoutes from './routes/ai';
-import authRoutes from './routes/auth';
-import chatRoutes from './routes/chat';
-import healthRoutes from './routes/health';
-import homeRoutes from './routes/home';
-import remindersRoutes from './routes/reminders';
-import todoCategoriesRoutes from './routes/todoCategories';
-import todosRoutes from './routes/todos';
-import usersRoutes from './routes/users';
-import type { AppEnv } from './types/hono';
+} from './lib/response.js';
+import { requestGuard } from './request.js';
+import aiRoutes from './routes/ai.js';
+import authRoutes from './routes/auth.js';
+import chatRoutes from './routes/chat.js';
+import healthRoutes from './routes/health.js';
+import homeRoutes from './routes/home.js';
+import remindersRoutes from './routes/reminders.js';
+import todoCategoriesRoutes from './routes/todoCategories.js';
+import todosRoutes from './routes/todos.js';
+import usersRoutes from './routes/users.js';
+import type { AppEnv } from './types/hono.js';
 
 const app = new Hono<AppEnv>();
 

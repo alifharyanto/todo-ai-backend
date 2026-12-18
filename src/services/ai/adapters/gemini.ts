@@ -1,4 +1,4 @@
-import { normalizeMessagesAttachments, stripThinkBlocks } from '../utils';
+import { normalizeMessagesAttachments, stripThinkBlocks } from '../utils.js';
 import type {
   AiAdapter,
   AiBuiltRequest,
@@ -7,7 +7,7 @@ import type {
   AiPart,
   AiProviderConfig,
   AiStreamChunkResult,
-} from '../types';
+} from '../types.js';
 
 function toGeminiParts(content: string | AiPart[]): Array<Record<string, unknown>> {
   if (typeof content === 'string') {

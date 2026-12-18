@@ -1,5 +1,6 @@
 import fs from 'node:fs';
-import type { AiPersonalization } from '../services/todoContext';
+import path from 'node:path';
+import type { AiPersonalization } from '../services/todoContext.js';
 
 export interface TodoPromptContextItem {
   id: string;
@@ -42,10 +43,17 @@ let cachedPrompts: SysPromptConfig | null = null;
 
 function loadSysPrompts(): SysPromptConfig {
   if (cachedPrompts) return cachedPrompts;
-  const fileUrl = new URL('./SYS_PROMPT.json', import.meta.url);
-  const raw = fs.readFileSync(fileUrl, 'utf8');
-  cachedPrompts = JSON.parse(raw) as SysPromptConfig;
-  return cachedPrompts;
+  try {
+    const fileUrl = new URL('./SYS_PROMPT.json', import.meta.url);
+    const raw = fs.readFileSync(fileUrl, 'utf8');
+    cachedPrompts = JSON.parse(raw) as SysPromptConfig;
+    return cachedPrompts;
+  } catch {
+    const fallbackPath = path.join(process.cwd(), 'src', 'config', 'SYS_PROMPT.json');
+    const raw = fs.readFileSync(fallbackPath, 'utf8');
+    cachedPrompts = JSON.parse(raw) as SysPromptConfig;
+    return cachedPrompts;
+  }
 }
 
 function renderTemplate(

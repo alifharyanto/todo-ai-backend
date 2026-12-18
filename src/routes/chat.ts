@@ -1,13 +1,13 @@
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
-import { getEnv } from '../config/env';
+import { getEnv } from '../config/env.js';
 import {
   buildUnifiedChatPrompt,
   getTitleGeneratorPrompt,
-} from '../config/prompts';
-import { sql } from '../db';
-import { nowReadable } from '../lib/relativeDate';
+} from '../config/prompts.js';
+import { sql } from '../db.js';
+import { nowReadable } from '../lib/relativeDate.js';
 import {
   AppError,
   fail,
@@ -16,25 +16,25 @@ import {
   validateJson,
   validateParam,
   validateQuery,
-} from '../lib/response';
-import { requireAuth } from '../middleware/auth';
-import { enforceDailyAiLimit, generate, generateStream } from '../services/ai';
-import type { AiMessage, AiPart } from '../services/ai/types';
+} from '../lib/response.js';
+import { requireAuth } from '../middleware/auth.js';
+import { enforceDailyAiLimit, generate, generateStream } from '../services/ai/index.js';
+import type { AiMessage, AiPart } from '../services/ai/types.js';
 import {
   extractProposedTodosFromText,
   TaskmateActionStreamFilter,
   type ProposeTodosActionMeta,
-} from '../services/chatActions';
+} from '../services/chatActions.js';
 import {
   buildTodosContext,
   ensureAndListUserCategories,
   getUserContextInfo,
-} from '../services/todoContext';
+} from '../services/todoContext.js';
 import {
   augmentPromptWithWebSearchIfNeeded,
   type WebSearchSourceMeta,
-} from '../services/webSearch';
-import type { AppEnv } from '../types/hono';
+} from '../services/webSearch.js';
+import type { AppEnv } from '../types/hono.js';
 
 const uuidParamSchema = z.object({
   id: z.string().uuid('ID harus berupa UUID yang valid.'),

@@ -1,15 +1,15 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { FALLBACK_GREETINGS, type GreetingItem } from '../config/greetingsFallback';
-import { buildHomeGreetingsPrompt } from '../config/prompts';
-import { sql } from '../db';
-import { enforceRateLimit } from '../lib/rateLimit';
-import { dayPart, formatLocalYmd, nowReadable } from '../lib/relativeDate';
-import { AppError, ok } from '../lib/response';
-import { requireAuth } from '../middleware/auth';
-import { generate } from '../services/ai';
-import { getUserContextInfo } from '../services/todoContext';
-import type { AppEnv } from '../types/hono';
+import { FALLBACK_GREETINGS, type GreetingItem } from '../config/greetingsFallback.js';
+import { buildHomeGreetingsPrompt } from '../config/prompts.js';
+import { sql } from '../db.js';
+import { enforceRateLimit } from '../lib/rateLimit.js';
+import { dayPart, formatLocalYmd, nowReadable } from '../lib/relativeDate.js';
+import { AppError, ok } from '../lib/response.js';
+import { requireAuth } from '../middleware/auth.js';
+import { generate } from '../services/ai/index.js';
+import { getUserContextInfo } from '../services/todoContext.js';
+import type { AppEnv } from '../types/hono.js';
 
 const greetingsSchema = z.object({
   greetings: z

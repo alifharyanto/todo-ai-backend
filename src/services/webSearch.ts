@@ -1,6 +1,6 @@
-import { getEnv } from '../config/env';
-import { generate } from './ai';
-import type { AiPart } from './ai/types';
+import { getEnv } from '../config/env.js';
+import { generate } from './ai/index.js';
+import type { AiPart } from './ai/types.js';
 
 export interface WebSearchResultItem {
   title: string;

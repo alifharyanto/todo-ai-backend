@@ -1,5 +1,5 @@
-import { AppError } from '../../lib/response';
-import type { AiMessage, AiPart } from './types';
+import { AppError } from '../../lib/response.js';
+import type { AiMessage, AiPart } from './types.js';
 
 export function isTextMimeType(mimeType: string): boolean {
   const lower = mimeType.toLowerCase().split(';')[0]?.trim() ?? '';

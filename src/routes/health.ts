@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
-import { sql } from '../db';
-import { fail, ok } from '../lib/response';
-import type { AppEnv } from '../types/hono';
+import { sql } from '../db.js';
+import { fail, ok } from '../lib/response.js';
+import type { AppEnv } from '../types/hono.js';
 
 const health = new Hono<AppEnv>();
 

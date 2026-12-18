@@ -1,15 +1,15 @@
-import { getEnv, type AiApiFormat } from '../../config/env';
-import { sql } from '../../db';
-import { AppError } from '../../lib/response';
-import { buildMockResponse } from './adapters/mock';
-import { getAiAdapter } from './adapters/registry';
+import { getEnv, type AiApiFormat } from '../../config/env.js';
+import { sql } from '../../db.js';
+import { AppError } from '../../lib/response.js';
+import { buildMockResponse } from './adapters/mock.js';
+import { getAiAdapter } from './adapters/registry.js';
 import type {
   AiGenerateInput,
   AiGenerateOutput,
   AiProviderConfig,
   AiStreamEvent,
-} from './types';
-import { normalizeMessagesAttachments, ThinkStreamFilter } from './utils';
+} from './types.js';
+import { normalizeMessagesAttachments, ThinkStreamFilter } from './utils.js';
 
 function parseExtraHeaders(raw: string): Record<string, string> {
   if (!raw.trim()) return {};

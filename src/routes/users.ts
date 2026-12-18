@@ -1,19 +1,19 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { sql } from '../db';
+import { sql } from '../db.js';
 import {
   hashPassword,
   sha256Hex,
   verifyPassword,
-} from '../lib/crypto';
-import { fail, ok, validateJson } from '../lib/response';
-import { requireAuth } from '../middleware/auth';
+} from '../lib/crypto.js';
+import { fail, ok, validateJson } from '../lib/response.js';
+import { requireAuth } from '../middleware/auth.js';
 import {
   DEFAULT_AI_PERSONALIZATION,
   normalizeAiPersonalization,
-} from '../services/todoContext';
-import { serializeUser } from './auth';
-import type { AppEnv } from '../types/hono';
+} from '../services/todoContext.js';
+import { serializeUser } from './auth.js';
+import type { AppEnv } from '../types/hono.js';
 
 function isValidTimezone(tz: string): boolean {
   try {

@@ -1,10 +1,10 @@
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
-import { AppError, fail, ok, validateJson } from '../lib/response';
-import { requireAuth } from '../middleware/auth';
-import { enforceDailyAiLimit, generate, generateStream } from '../services/ai';
-import type { AppEnv } from '../types/hono';
+import { AppError, fail, ok, validateJson } from '../lib/response.js';
+import { requireAuth } from '../middleware/auth.js';
+import { enforceDailyAiLimit, generate, generateStream } from '../services/ai/index.js';
+import type { AppEnv } from '../types/hono.js';
 
 const partSchema = z.discriminatedUnion('type', [
   z.object({

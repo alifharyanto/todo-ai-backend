@@ -1,0 +1,12 @@
+{
+  "expo": {
+    "extra": {
+      "eas": {
+        "projectId": "3fbef0db-79fc-49a5-b48d-a562fc4c2527"
+      }
+    },
+    "android": {
+      "package": "com.alifharyanto.backend"
+    }
+  }
+}

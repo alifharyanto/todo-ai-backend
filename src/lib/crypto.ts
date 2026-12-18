@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { sign, verify } from 'hono/jwt';
-import { getEnv } from '../config/env';
+import { getEnv } from '../config/env.js';
 
 const BCRYPT_ROUNDS = 10;
 

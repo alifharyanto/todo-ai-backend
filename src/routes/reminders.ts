@@ -4,19 +4,19 @@ import { z } from 'zod';
 import {
   buildReminderTextsPrompt,
   type ReminderSlotPromptItem,
-} from '../config/prompts';
-import { sql } from '../db';
-import { enforceRateLimit } from '../lib/rateLimit';
+} from '../config/prompts.js';
+import { sql } from '../db.js';
+import { enforceRateLimit } from '../lib/rateLimit.js';
 import {
   getZonedParts,
   nowReadable,
   relativeLabel,
-} from '../lib/relativeDate';
-import { AppError, fail, ok, toIsoString, validateQuery } from '../lib/response';
-import { requireAuth } from '../middleware/auth';
-import { generate } from '../services/ai';
-import { getUserContextInfo } from '../services/todoContext';
-import type { AppEnv } from '../types/hono';
+} from '../lib/relativeDate.js';
+import { AppError, fail, ok, toIsoString, validateQuery } from '../lib/response.js';
+import { requireAuth } from '../middleware/auth.js';
+import { generate } from '../services/ai/index.js';
+import { getUserContextInfo } from '../services/todoContext.js';
+import type { AppEnv } from '../types/hono.js';
 
 const planQuerySchema = z.object({
   days: z.preprocess(

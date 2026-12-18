@@ -3,9 +3,9 @@ import { z } from 'zod';
 import {
   buildTodoAnalyzePrompt,
   buildTodoExtractPrompt,
-} from '../config/prompts';
-import { sql } from '../db';
-import { nowReadable } from '../lib/relativeDate';
+} from '../config/prompts.js';
+import { sql } from '../db.js';
+import { nowReadable } from '../lib/relativeDate.js';
 import {
   AppError,
   fail,
@@ -14,15 +14,15 @@ import {
   validateJson,
   validateParam,
   validateQuery,
-} from '../lib/response';
-import { requireAuth } from '../middleware/auth';
-import { enforceDailyAiLimit, generate } from '../services/ai';
+} from '../lib/response.js';
+import { requireAuth } from '../middleware/auth.js';
+import { enforceDailyAiLimit, generate } from '../services/ai/index.js';
 import {
   buildTodosContext,
   ensureAndListUserCategories,
   getUserContextInfo,
-} from '../services/todoContext';
-import type { AppEnv } from '../types/hono';
+} from '../services/todoContext.js';
+import type { AppEnv } from '../types/hono.js';
 
 const todoStatusSchema = z.enum(['belum', 'proses', 'selesai']);
 const todoTabSchema = z.enum(['semua', 'hari_ini', 'selesai']);

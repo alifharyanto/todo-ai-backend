@@ -1,6 +1,6 @@
 import type { Context } from 'hono';
-import { sql } from '../db';
-import { AppError } from './response';
+import { sql } from '../db.js';
+import { AppError } from './response.js';
 
 /**
  * Ambil IP klien dari header x-forwarded-for (elemen pertama).

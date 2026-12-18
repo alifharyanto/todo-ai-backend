@@ -1,9 +1,9 @@
-import type { AiApiFormat } from '../../../config/env';
-import type { AiAdapter } from '../types';
-import { anthropicAdapter } from './anthropic';
-import { geminiAdapter } from './gemini';
-import { mockAdapter } from './mock';
-import { openaiAdapter } from './openai';
+import type { AiApiFormat } from '../../../config/env.js';
+import type { AiAdapter } from '../types.js';
+import { anthropicAdapter } from './anthropic.js';
+import { geminiAdapter } from './gemini.js';
+import { mockAdapter } from './mock.js';
+import { openaiAdapter } from './openai.js';
 
 const ADAPTERS: Record<AiApiFormat, AiAdapter> = {
   openai: openaiAdapter,

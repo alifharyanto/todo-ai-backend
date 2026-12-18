@@ -1,7 +1,7 @@
 import type { MiddlewareHandler } from 'hono';
-import { verifyAccessToken } from '../lib/crypto';
-import { fail } from '../lib/response';
-import type { AppEnv } from '../types/hono';
+import { verifyAccessToken } from '../lib/crypto.js';
+import { fail } from '../lib/response.js';
+import type { AppEnv } from '../types/hono.js';
 
 /**
  * Middleware autentikasi Bearer JWT. Mengisi c.set('userId', sub) untuk dipakai di route privat.

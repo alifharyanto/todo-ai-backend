@@ -2,20 +2,20 @@ import crypto from 'node:crypto';
 import { Hono } from 'hono';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { z } from 'zod';
-import { getEnv, getGoogleClientIds } from '../config/env';
-import { sql } from '../db';
+import { getEnv, getGoogleClientIds } from '../config/env.js';
+import { sql } from '../db.js';
 import {
   generateOpaqueToken,
   hashPassword,
   sha256Hex,
   signAccessToken,
   verifyPassword,
-} from '../lib/crypto';
-import { sendPasswordResetEmail } from '../lib/mailer';
-import { enforceRateLimit, getClientIp } from '../lib/rateLimit';
-import { AppError, fail, ok, validateJson } from '../lib/response';
-import { requireAuth } from '../middleware/auth';
-import type { AppEnv } from '../types/hono';
+} from '../lib/crypto.js';
+import { sendPasswordResetEmail } from '../lib/mailer.js';
+import { enforceRateLimit, getClientIp } from '../lib/rateLimit.js';
+import { AppError, fail, ok, validateJson } from '../lib/response.js';
+import { requireAuth } from '../middleware/auth.js';
+import type { AppEnv } from '../types/hono.js';
 
 const GOOGLE_JWKS = createRemoteJWKSet(
   new URL('https://www.googleapis.com/oauth2/v3/certs'),

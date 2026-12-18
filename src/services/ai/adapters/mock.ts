@@ -1,10 +1,10 @@
-import { FALLBACK_GREETINGS } from '../../../config/greetingsFallback';
+import { FALLBACK_GREETINGS } from '../../../config/greetingsFallback.js';
 import type {
   AiAdapter,
   AiGenerateInput,
   AiGenerateOutput,
   AiProviderConfig,
-} from '../types';
+} from '../types.js';
 
 function extractLastUserText(input: AiGenerateInput): string {
   const last = [...input.messages].reverse().find((m) => m.role === 'user');

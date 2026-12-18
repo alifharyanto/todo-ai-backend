@@ -6,7 +6,7 @@ import {
   isOverdue,
   nowReadable,
   relativeLabel,
-} from './relativeDate';
+} from './relativeDate.js';
 
 const TZ = 'Asia/Jakarta';
 const NOW = '2026-12-18T14:00:00+07:00'; // Jumat

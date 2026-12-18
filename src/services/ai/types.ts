@@ -1,4 +1,4 @@
-import type { AiApiFormat } from '../../config/env';
+import type { AiApiFormat } from '../../config/env.js';
 
 export type AiTaskKind =
   | 'chat'

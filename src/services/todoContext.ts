@@ -1,13 +1,13 @@
-import type { TodoPromptContextItem } from '../config/prompts';
-import { sql } from '../db';
-import { toIsoString } from '../lib/response';
+import type { TodoPromptContextItem } from '../config/prompts.js';
+import { sql } from '../db.js';
+import { toIsoString } from '../lib/response.js';
 import {
   daysUntil,
   formatDeadlineLocal,
   hoursUntil,
   isOverdue,
   relativeLabel,
-} from '../lib/relativeDate';
+} from '../lib/relativeDate.js';
 
 export const DEFAULT_TODO_CATEGORIES = ['Kuliah', 'Kerja', 'Pribadi'] as const;
 
