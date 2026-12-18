@@ -13,6 +13,8 @@
   "type": "module",
   "dependencies": {
     "@hono/node-server": "^2.1.13",
+    "@neondatabase/serverless": "^1.2.2",
+    "dotenv": "^18.0.10",
     "hono": "^5.0.3"
   },
   "devDependencies": {
