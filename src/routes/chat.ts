@@ -30,7 +30,10 @@ import {
   ensureAndListUserCategories,
   getUserContextInfo,
 } from '../services/todoContext';
-import { augmentPromptWithWebSearchIfNeeded } from '../services/webSearch';
+import {
+  augmentPromptWithWebSearchIfNeeded,
+  type WebSearchSourceMeta,
+} from '../services/webSearch';
 import type { AppEnv } from '../types/hono';
 
 const uuidParamSchema = z.object({
@@ -195,6 +198,16 @@ function makeSnippet(text: string, query: string): string | null {
   const prefix = start > 0 ? '...' : '';
   const suffix = end < clean.length ? '...' : '';
   return `${prefix}${clean.slice(start, end)}${suffix}`;
+}
+
+function buildAssistantMetaJson(
+  actionMeta: ProposeTodosActionMeta | null,
+  sources: WebSearchSourceMeta[],
+): string | null {
+  const payload: Record<string, unknown> = {};
+  if (actionMeta) payload.action = actionMeta;
+  if (sources.length > 0) payload.sources = sources;
+  return Object.keys(payload).length > 0 ? JSON.stringify(payload) : null;
 }
 
 async function resolveUnifiedSystemPrompt(userId: string): Promise<{
@@ -591,11 +604,12 @@ chat.post(
       const { systemPrompt, nowReadableText } = await resolveUnifiedSystemPrompt(userId);
 
       if (!body.stream) {
-        const finalSystemPrompt = await augmentPromptWithWebSearchIfNeeded({
-          systemPrompt,
-          userText: body.content,
-          nowReadable: nowReadableText,
-        });
+        const { systemPrompt: finalSystemPrompt, sources } =
+          await augmentPromptWithWebSearchIfNeeded({
+            systemPrompt,
+            userText: body.content,
+            nowReadable: nowReadableText,
+          });
 
         const [aiResult, generatedTitle] = await Promise.all([
           generate({
@@ -610,7 +624,7 @@ chat.post(
         const actionMeta: ProposeTodosActionMeta | null = todos
           ? { type: 'propose_todos', status: 'pending', todos }
           : null;
-        const metaJson = actionMeta ? JSON.stringify({ action: actionMeta }) : null;
+        const metaJson = buildAssistantMetaJson(actionMeta, sources);
 
         const assistantMsgRows = await sql`
           INSERT INTO messages (conversation_id, role, content, model, input_tokens, output_tokens, meta)
@@ -683,14 +697,20 @@ chat.post(
 
         await sse.writeSSE({
           event: 'status',
-          data: JSON.stringify({ phase: 'thinking' }),
+          data: JSON.stringify({
+            phase: 'thinking',
+            detail: 'Memahami pertanyaan & konteks tugasmu...',
+          }),
         });
 
         const streamFilter = new TaskmateActionStreamFilter(async () => {
           if (!abortController.signal.aborted) {
             await sse.writeSSE({
               event: 'status',
-              data: JSON.stringify({ phase: 'preparing_todos' }),
+              data: JSON.stringify({
+                phase: 'preparing_todos',
+                detail: 'Menyiapkan daftar tugas...',
+              }),
             });
           }
         });
@@ -699,20 +719,38 @@ chat.post(
         let finalModel = '';
 
         try {
-          const finalSystemPrompt = await augmentPromptWithWebSearchIfNeeded({
-            systemPrompt,
-            userText: body.content,
-            nowReadable: nowReadableText,
-            signal: abortController.signal,
-            onSearching: async (query) => {
-              if (!abortController.signal.aborted) {
-                await sse.writeSSE({
-                  event: 'status',
-                  data: JSON.stringify({ phase: 'searching_web', query }),
-                });
-              }
-            },
-          });
+          const { systemPrompt: finalSystemPrompt, sources } =
+            await augmentPromptWithWebSearchIfNeeded({
+              systemPrompt,
+              userText: body.content,
+              nowReadable: nowReadableText,
+              signal: abortController.signal,
+              onSearching: async (query) => {
+                if (!abortController.signal.aborted) {
+                  await sse.writeSSE({
+                    event: 'status',
+                    data: JSON.stringify({
+                      phase: 'searching_web',
+                      detail: `Mencari di internet: "${query}"...`,
+                      query,
+                    }),
+                  });
+                }
+              },
+              onAnalyzing: async (didSearch) => {
+                if (!abortController.signal.aborted) {
+                  await sse.writeSSE({
+                    event: 'status',
+                    data: JSON.stringify({
+                      phase: 'analyzing',
+                      detail: didSearch
+                        ? 'Menganalisa hasil pencarian & menyusun jawaban...'
+                        : 'Menganalisa & menyusun jawaban...',
+                    }),
+                  });
+                }
+              },
+            });
 
           for await (const event of generateStream(
             { system: finalSystemPrompt, messages: aiMessages, taskKind: 'chat' },
@@ -743,7 +781,7 @@ chat.post(
               const actionMeta: ProposeTodosActionMeta | null = todos
                 ? { type: 'propose_todos', status: 'pending', todos }
                 : null;
-              const metaJson = actionMeta ? JSON.stringify({ action: actionMeta }) : null;
+              const metaJson = buildAssistantMetaJson(actionMeta, sources);
 
               const savedRows = await sql`
                 INSERT INTO messages (conversation_id, role, content, model, input_tokens, output_tokens, meta)
@@ -765,6 +803,16 @@ chat.post(
                 SET last_message_at = NOW(), updated_at = NOW()
                 WHERE id = ${conversationId}::uuid
               `;
+
+              if (sources.length > 0) {
+                await sse.writeSSE({
+                  event: 'sources',
+                  data: JSON.stringify({
+                    messageId: assistantMessageId,
+                    sources,
+                  }),
+                });
+              }
 
               if (actionMeta) {
                 await sse.writeSSE({
@@ -1236,11 +1284,12 @@ chat.post(
       );
 
       if (!body.stream) {
-        const finalSystemPrompt = await augmentPromptWithWebSearchIfNeeded({
-          systemPrompt,
-          userText: lastUserText,
-          nowReadable: nowReadableText,
-        });
+        const { systemPrompt: finalSystemPrompt, sources } =
+          await augmentPromptWithWebSearchIfNeeded({
+            systemPrompt,
+            userText: lastUserText,
+            nowReadable: nowReadableText,
+          });
 
         const aiResult = await generate({
           system: finalSystemPrompt,
@@ -1252,7 +1301,7 @@ chat.post(
         const actionMeta: ProposeTodosActionMeta | null = todos
           ? { type: 'propose_todos', status: 'pending', todos }
           : null;
-        const metaJson = actionMeta ? JSON.stringify({ action: actionMeta }) : null;
+        const metaJson = buildAssistantMetaJson(actionMeta, sources);
 
         const savedRows = await sql`
           INSERT INTO messages (conversation_id, role, content, model, input_tokens, output_tokens, meta)
@@ -1293,14 +1342,20 @@ chat.post(
 
         await sse.writeSSE({
           event: 'status',
-          data: JSON.stringify({ phase: 'thinking' }),
+          data: JSON.stringify({
+            phase: 'thinking',
+            detail: 'Memahami ulang pertanyaan...',
+          }),
         });
 
         const streamFilter = new TaskmateActionStreamFilter(async () => {
           if (!abortController.signal.aborted) {
             await sse.writeSSE({
               event: 'status',
-              data: JSON.stringify({ phase: 'preparing_todos' }),
+              data: JSON.stringify({
+                phase: 'preparing_todos',
+                detail: 'Menyiapkan daftar tugas...',
+              }),
             });
           }
         });
@@ -1308,20 +1363,38 @@ chat.post(
         let completedNormally = false;
 
         try {
-          const finalSystemPrompt = await augmentPromptWithWebSearchIfNeeded({
-            systemPrompt,
-            userText: lastUserText,
-            nowReadable: nowReadableText,
-            signal: abortController.signal,
-            onSearching: async (query) => {
-              if (!abortController.signal.aborted) {
-                await sse.writeSSE({
-                  event: 'status',
-                  data: JSON.stringify({ phase: 'searching_web', query }),
-                });
-              }
-            },
-          });
+          const { systemPrompt: finalSystemPrompt, sources } =
+            await augmentPromptWithWebSearchIfNeeded({
+              systemPrompt,
+              userText: lastUserText,
+              nowReadable: nowReadableText,
+              signal: abortController.signal,
+              onSearching: async (query) => {
+                if (!abortController.signal.aborted) {
+                  await sse.writeSSE({
+                    event: 'status',
+                    data: JSON.stringify({
+                      phase: 'searching_web',
+                      detail: `Mencari di internet: "${query}"...`,
+                      query,
+                    }),
+                  });
+                }
+              },
+              onAnalyzing: async (didSearch) => {
+                if (!abortController.signal.aborted) {
+                  await sse.writeSSE({
+                    event: 'status',
+                    data: JSON.stringify({
+                      phase: 'analyzing',
+                      detail: didSearch
+                        ? 'Menganalisa hasil pencarian & menyusun jawaban...'
+                        : 'Menganalisa & menyusun jawaban...',
+                    }),
+                  });
+                }
+              },
+            });
 
           for await (const event of generateStream(
             { system: finalSystemPrompt, messages: aiMessages, taskKind: 'chat' },
@@ -1350,7 +1423,7 @@ chat.post(
               const actionMeta: ProposeTodosActionMeta | null = todos
                 ? { type: 'propose_todos', status: 'pending', todos }
                 : null;
-              const metaJson = actionMeta ? JSON.stringify({ action: actionMeta }) : null;
+              const metaJson = buildAssistantMetaJson(actionMeta, sources);
 
               const savedRows = await sql`
                 INSERT INTO messages (conversation_id, role, content, model, input_tokens, output_tokens, meta)
@@ -1372,6 +1445,16 @@ chat.post(
                 SET last_message_at = NOW(), updated_at = NOW()
                 WHERE id = ${conversationId}::uuid
               `;
+
+              if (sources.length > 0) {
+                await sse.writeSSE({
+                  event: 'sources',
+                  data: JSON.stringify({
+                    messageId: assistantMessageId,
+                    sources,
+                  }),
+                });
+              }
 
               if (actionMeta) {
                 await sse.writeSSE({

@@ -152,7 +152,7 @@ function createTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal) {
   const controller = new AbortController();
   let timedOut = false;
 
-  const timer = setTimeout(() => {
+  let timer = setTimeout(() => {
     timedOut = true;
     controller.abort();
   }, timeoutMs);
@@ -172,6 +172,14 @@ function createTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal) {
   return {
     signal: controller.signal,
     didTimeout: () => timedOut,
+    touch: () => {
+      if (timedOut || controller.signal.aborted) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+    },
     cleanup: () => {
       clearTimeout(timer);
       externalSignal?.removeEventListener('abort', onExternalAbort);
@@ -308,6 +316,7 @@ async function* streamSingleProvider(
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
+      timeoutCtrl.touch();
       if (externalSignal?.aborted) {
         await reader.cancel();
         return;

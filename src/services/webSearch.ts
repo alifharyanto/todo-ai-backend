@@ -6,12 +6,23 @@ export interface WebSearchResultItem {
   title: string;
   url: string;
   snippet: string;
+  sourceDomain?: string;
+}
+
+export interface WebSearchSourceMeta {
+  url: string;
+  domain: string;
+  faviconUrl: string;
+  title: string;
 }
 
 export interface WebSearchDecision {
   needSearch: boolean;
   query: string | null;
 }
+
+const TRIVIAL_MESSAGE_REGEX =
+  /^(hai|halo|hi|hello|hey|p|tes|test|pagi|siang|sore|malam|oke|ok|siap|sip|makasih|terima\s*kasih|thanks|thank\s*you|baik|noted)[!?.~\s]*$/i;
 
 export function extractUserTextForSearch(
   content: string | AiPart[] | undefined,
@@ -62,7 +73,11 @@ export async function decideIfNeedsWebSearch(
   }
 
   const trimmed = userText.trim();
-  if (trimmed.length < 4 || signal?.aborted) {
+  if (
+    trimmed.length < 6 ||
+    TRIVIAL_MESSAGE_REGEX.test(trimmed) ||
+    signal?.aborted
+  ) {
     return { needSearch: false, query: null };
   }
 
@@ -74,17 +89,22 @@ export async function decideIfNeedsWebSearch(
     'Skema JSON persis: {"needSearch":true|false,"query":"kata kunci pencarian singkat atau null"}',
   ].join('\n');
 
+  const decisionCtrl = new AbortController();
+  const onParentAbort = () => decisionCtrl.abort();
+  signal?.addEventListener('abort', onParentAbort, { once: true });
+  const decisionTimer = setTimeout(() => decisionCtrl.abort(), 3000);
+
   try {
     const res = await generate(
       {
         system,
         messages: [{ role: 'user', content: trimmed.slice(0, 500) }],
         temperature: 0,
-        maxOutputTokens: 200,
+        maxOutputTokens: 120,
         responseFormat: 'json',
         taskKind: 'search_decide',
       },
-      { signal },
+      { signal: decisionCtrl.signal },
     );
 
     const parsed = JSON.parse(stripJsonFence(res.text)) as {
@@ -103,6 +123,9 @@ export async function decideIfNeedsWebSearch(
     return { needSearch: needSearch && Boolean(query), query };
   } catch {
     return { needSearch: false, query: null };
+  } finally {
+    clearTimeout(decisionTimer);
+    signal?.removeEventListener('abort', onParentAbort);
   }
 }
 
@@ -261,20 +284,31 @@ async function searchGoogleNewsRss(
       const block = match[1] ?? '';
       const titleMatch = block.match(/<title>([\s\S]*?)<\/title>/i);
       const linkMatch = block.match(/<link>([\s\S]*?)<\/link>/i);
+      const sourceMatch = block.match(/<source[^>]*url="([^"]+)"[^>]*>/i);
       const pubDateMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i);
       const descMatch = block.match(/<description>([\s\S]*?)<\/description>/i);
 
       const title = stripHtmlTags(titleMatch?.[1] ?? '').replace(/<!\[CDATA\[|\]\]>/g, '').trim();
       const link = (linkMatch?.[1] ?? '').trim();
+      const sourceUrl = (sourceMatch?.[1] ?? '').trim();
       const pubDate = (pubDateMatch?.[1] ?? '').trim();
       const desc = stripHtmlTags(descMatch?.[1] ?? '').replace(/<!\[CDATA\[|\]\]>/g, '').trim();
+
+      let sourceDomain: string | undefined;
+      try {
+        if (sourceUrl) {
+          sourceDomain = new URL(sourceUrl).hostname.replace(/^www\./i, '');
+        }
+      } catch {
+        sourceDomain = undefined;
+      }
 
       if (title && link) {
         const snippet = [pubDate ? `(${pubDate})` : '', desc || title]
           .filter(Boolean)
           .join(' ')
           .slice(0, 350);
-        items.push({ title, url: link, snippet });
+        items.push({ title, url: link, snippet, sourceDomain });
       }
     }
 
@@ -299,7 +333,7 @@ export async function searchInternet(
     if (externalSignal.aborted) return [];
     externalSignal.addEventListener('abort', onAbort, { once: true });
   }
-  const timer = setTimeout(() => controller.abort(), 7500);
+  const timer = setTimeout(() => controller.abort(), 4500);
 
   try {
     if (env.TAVILY_API_KEY) {
@@ -354,31 +388,67 @@ export function formatWebSearchContext(
   ].join('\n');
 }
 
+export function extractWebSources(
+  results: WebSearchResultItem[],
+): WebSearchSourceMeta[] {
+  const seenDomains = new Set<string>();
+  const sources: WebSearchSourceMeta[] = [];
+
+  for (const item of results) {
+    let domain = item.sourceDomain ?? '';
+    if (!domain) {
+      try {
+        domain = new URL(item.url).hostname.replace(/^www\./i, '');
+      } catch {
+        continue;
+      }
+    }
+    if (!domain || seenDomains.has(domain)) continue;
+    seenDomains.add(domain);
+    sources.push({
+      url: item.url,
+      domain,
+      faviconUrl: `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=64`,
+      title: item.title,
+    });
+    if (sources.length >= 5) break;
+  }
+
+  return sources;
+}
+
 /**
  * Mengevaluasi apakah pesan memerlukan pencarian web; jika ya, memanggil callback status
- * lalu menyisipkan hasil pencarian ke system prompt.
+ * lalu menyisipkan hasil pencarian ke system prompt dan mengembalikan sumber domainnya.
  */
 export async function augmentPromptWithWebSearchIfNeeded(params: {
   systemPrompt: string;
   userText: string;
   nowReadable: string;
   onSearching?: (query: string) => Promise<void> | void;
+  onAnalyzing?: (didSearch: boolean) => Promise<void> | void;
   signal?: AbortSignal;
-}): Promise<string> {
+}): Promise<{ systemPrompt: string; sources: WebSearchSourceMeta[] }> {
   const decision = await decideIfNeedsWebSearch(
     params.userText,
     params.nowReadable,
     params.signal,
   );
   if (!decision.needSearch || !decision.query || params.signal?.aborted) {
-    return params.systemPrompt;
+    await params.onAnalyzing?.(false);
+    return { systemPrompt: params.systemPrompt, sources: [] };
   }
 
   await params.onSearching?.(decision.query);
   if (params.signal?.aborted) {
-    return params.systemPrompt;
+    return { systemPrompt: params.systemPrompt, sources: [] };
   }
 
   const results = await searchInternet(decision.query, params.signal);
-  return `${params.systemPrompt}${formatWebSearchContext(decision.query, results)}`;
+  await params.onAnalyzing?.(true);
+
+  return {
+    systemPrompt: `${params.systemPrompt}${formatWebSearchContext(decision.query, results)}`,
+    sources: extractWebSources(results),
+  };
 }
