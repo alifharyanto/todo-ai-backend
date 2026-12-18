@@ -30,7 +30,15 @@ function parseExtraHeaders(raw: string): Record<string, string> {
   }
 }
 
-function getPrimaryConfig(): AiProviderConfig {
+function parseModelList(rawModel: string, defaultModel: string): string[] {
+  const list = rawModel
+    .split(',')
+    .map((m) => m.trim())
+    .filter((m) => m.length > 0);
+  return list.length > 0 ? list : [defaultModel];
+}
+
+function getPrimaryConfigs(): AiProviderConfig[] {
   const env = getEnv();
   const format = env.AI_API;
   if (!format) {
@@ -41,7 +49,7 @@ function getPrimaryConfig(): AiProviderConfig {
     );
   }
 
-  if (format !== 'mock' && (!env.AI_ENDPOINT || !env.AI_MODEL || !env.AI_API_KEY)) {
+  if (format !== 'mock' && (!env.AI_ENDPOINT || !env.AI_MODEL.trim() || !env.AI_API_KEY)) {
     throw new AppError(
       503,
       'AI_NOT_CONFIGURED',
@@ -49,42 +57,52 @@ function getPrimaryConfig(): AiProviderConfig {
     );
   }
 
-  return {
+  const models = parseModelList(env.AI_MODEL, 'mock-taskmate-v1');
+  const extraHeaders = parseExtraHeaders(env.AI_EXTRA_HEADERS);
+
+  return models.map((model) => ({
     format,
     endpoint: env.AI_ENDPOINT,
-    model: env.AI_MODEL || 'mock-taskmate-v1',
+    model,
     apiKey: env.AI_API_KEY,
     apiVersion: env.AI_API_VERSION,
-    extraHeaders: parseExtraHeaders(env.AI_EXTRA_HEADERS),
+    extraHeaders,
     timeoutMs: env.AI_TIMEOUT_MS,
     defaultTemperature: env.AI_TEMPERATURE,
     defaultMaxTokens: env.AI_MAX_OUTPUT_TOKENS,
-  };
+  }));
 }
 
-function getFallbackConfig(): AiProviderConfig | null {
+function getFallbackConfigs(): AiProviderConfig[] {
   const env = getEnv();
   const format: AiApiFormat | '' = env.AI_FALLBACK_API;
-  if (!format) return null;
+  if (!format) return [];
 
   if (
     format !== 'mock' &&
-    (!env.AI_FALLBACK_ENDPOINT || !env.AI_FALLBACK_MODEL || !env.AI_FALLBACK_API_KEY)
+    (!env.AI_FALLBACK_ENDPOINT || !env.AI_FALLBACK_MODEL.trim() || !env.AI_FALLBACK_API_KEY)
   ) {
-    return null;
+    return [];
   }
 
-  return {
+  const models = parseModelList(env.AI_FALLBACK_MODEL, 'mock-taskmate-fallback');
+  const extraHeaders = parseExtraHeaders(env.AI_EXTRA_HEADERS);
+
+  return models.map((model) => ({
     format,
     endpoint: env.AI_FALLBACK_ENDPOINT,
-    model: env.AI_FALLBACK_MODEL || 'mock-taskmate-fallback',
+    model,
     apiKey: env.AI_FALLBACK_API_KEY,
     apiVersion: env.AI_API_VERSION,
-    extraHeaders: parseExtraHeaders(env.AI_EXTRA_HEADERS),
+    extraHeaders,
     timeoutMs: env.AI_TIMEOUT_MS,
     defaultTemperature: env.AI_TEMPERATURE,
     defaultMaxTokens: env.AI_MAX_OUTPUT_TOKENS,
-  };
+  }));
+}
+
+function getAllCandidateConfigs(): AiProviderConfig[] {
+  return [...getPrimaryConfigs(), ...getFallbackConfigs()];
 }
 
 function mapProviderHttpError(status: number, retryAfterHeader: string | null): AppError {
@@ -398,56 +416,75 @@ async function* streamSingleProvider(
 }
 
 /**
- * Fungsi utama pemanggilan AI non-streaming dengan fallback otomatis.
+ * Fungsi utama pemanggilan AI non-streaming dengan rotasi multi-model & fallback otomatis.
  */
 export async function generate(
   input: AiGenerateInput,
   options?: { signal?: AbortSignal },
 ): Promise<AiGenerateOutput> {
-  const primary = getPrimaryConfig();
-  try {
-    return await callSingleProvider(input, primary, options?.signal);
-  } catch (err) {
-    const fallback = getFallbackConfig();
-    if (fallback && shouldFallback(err) && !options?.signal?.aborted) {
-      console.warn(`[AI] Fallback ke provider ${fallback.format}`);
-      return callSingleProvider(input, fallback, options?.signal);
+  const candidates = getAllCandidateConfigs();
+  let lastError: unknown;
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const cfg = candidates[i];
+    try {
+      return await callSingleProvider(input, cfg, options?.signal);
+    } catch (err) {
+      lastError = err;
+      const hasNext = i < candidates.length - 1;
+      if (hasNext && shouldFallback(err) && !options?.signal?.aborted) {
+        const next = candidates[i + 1];
+        console.warn(`[AI] Fallback ke ${next.format} (${next.model})`);
+        continue;
+      }
+      throw err;
     }
-    throw err;
   }
+
+  throw lastError;
 }
 
 /**
- * Fungsi utama streaming AI (SSE) dengan fallback otomatis jika belum ada token terkirim.
+ * Fungsi utama streaming AI (SSE) dengan rotasi multi-model & fallback otomatis
+ * jika gagal sebelum ada token terkirim.
  */
 export async function* generateStream(
   input: AiGenerateInput,
   options?: { signal?: AbortSignal },
 ): AsyncGenerator<AiStreamEvent> {
-  const primary = getPrimaryConfig();
-  let emittedDelta = false;
+  const candidates = getAllCandidateConfigs();
+  let lastError: unknown;
 
-  try {
-    for await (const ev of streamSingleProvider(input, primary, options?.signal)) {
-      if (ev.type === 'delta') {
-        emittedDelta = true;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const cfg = candidates[i];
+    let emittedDelta = false;
+
+    try {
+      for await (const ev of streamSingleProvider(input, cfg, options?.signal)) {
+        if (ev.type === 'delta') {
+          emittedDelta = true;
+        }
+        yield ev;
       }
-      yield ev;
-    }
-  } catch (err) {
-    const fallback = getFallbackConfig();
-    if (
-      !emittedDelta &&
-      fallback &&
-      shouldFallback(err) &&
-      !options?.signal?.aborted
-    ) {
-      console.warn(`[AIStream] Fallback ke provider ${fallback.format}`);
-      yield* streamSingleProvider(input, fallback, options?.signal);
       return;
+    } catch (err) {
+      lastError = err;
+      const hasNext = i < candidates.length - 1;
+      if (
+        !emittedDelta &&
+        hasNext &&
+        shouldFallback(err) &&
+        !options?.signal?.aborted
+      ) {
+        const next = candidates[i + 1];
+        console.warn(`[AIStream] Fallback ke ${next.format} (${next.model})`);
+        continue;
+      }
+      throw err;
     }
-    throw err;
   }
+
+  throw lastError;
 }
 
 /**
