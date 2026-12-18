@@ -1,4 +1,4 @@
-# To-Do AI Backend (Hono + Vercel)
+# FX Intelligence AI Backend
 
 Backend API ringan menggunakan [Hono](https://hono.dev/) dan TypeScript untuk aplikasi React Native AI Chatbot.
 
