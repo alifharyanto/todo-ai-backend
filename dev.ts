@@ -1,5 +1,5 @@
 import { serve } from '@hono/node-server'
-import app from './api/index.ts'
+import app from './src/index.ts'
 
 serve({
   fetch: app.fetch,
