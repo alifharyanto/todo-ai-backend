@@ -76,6 +76,9 @@ const envSchema = z.object({
   WEB_SEARCH_ENABLED: booleanStringSchema,
   TAVILY_API_KEY: z.string().optional().default(''),
   SERPER_API_KEY: z.string().optional().default(''),
+
+  TMDB_API_KEY: z.string().optional().default(''),
+  TMDB_READ_TOKEN: z.string().optional().default(''),
 });
 
 export type EnvConfig = z.infer<typeof envSchema>;

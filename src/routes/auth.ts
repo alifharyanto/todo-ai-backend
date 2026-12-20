@@ -12,6 +12,10 @@ import {
   verifyPassword,
 } from '../lib/crypto.js';
 import { sendPasswordResetEmail } from '../lib/mailer.js';
+import {
+  createAndSendOtpChallenge,
+  verifyAndConsumeOtpChallenge,
+} from '../lib/otp.js';
 import { enforceRateLimit, getClientIp } from '../lib/rateLimit.js';
 import { AppError, fail, ok, validateJson } from '../lib/response.js';
 import { requireAuth } from '../middleware/auth.js';
@@ -223,6 +227,135 @@ auth.post('/login', validateJson(loginSchema), async (c) => {
     if (err instanceof AppError) throw err;
     console.error('[AuthLoginError]', err);
     return fail(c, 500, 'LOGIN_FAILED', 'Gagal memproses login.');
+  }
+});
+
+const otpVerifySchema = z.object({
+  challengeId: z.string().uuid('ID tantangan OTP tidak valid.'),
+  code: z
+    .string()
+    .trim()
+    .regex(/^\d{6}$/, 'Kode OTP harus 6 digit angka.'),
+});
+
+// POST /api/v1/auth/otp/login/request (verifikasi email+password lalu kirim kode OTP)
+auth.post('/otp/login/request', validateJson(loginSchema), async (c) => {
+  const body = c.req.valid('json');
+  const normalizedEmail = body.email.toLowerCase();
+  const ip = getClientIp(c);
+
+  try {
+    await enforceRateLimit({
+      keyPrefix: 'auth:otp-login',
+      identifier: `${ip}:${normalizedEmail}`,
+    });
+
+    const rows = await sql`
+      SELECT id, email, password_hash, full_name
+      FROM users
+      WHERE email = ${normalizedEmail}
+      LIMIT 1
+    `;
+
+    if (rows.length === 0) {
+      return fail(c, 401, 'INVALID_CREDENTIALS', 'Email atau password salah.');
+    }
+
+    const userRow = rows[0] as {
+      id: string;
+      email: string;
+      password_hash: string | null;
+      full_name: string;
+    };
+
+    if (!userRow.password_hash) {
+      return fail(c, 401, 'INVALID_CREDENTIALS', 'Email atau password salah.');
+    }
+
+    const validPassword = await verifyPassword(body.password, userRow.password_hash);
+    if (!validPassword) {
+      return fail(c, 401, 'INVALID_CREDENTIALS', 'Email atau password salah.');
+    }
+
+    const challenge = await createAndSendOtpChallenge({
+      userId: userRow.id,
+      targetEmail: String(userRow.email),
+      fullName: userRow.full_name,
+      purpose: 'login',
+    });
+
+    if (!challenge.delivered) {
+      return fail(
+        c,
+        502,
+        'OTP_DELIVERY_FAILED',
+        'Gagal mengirim kode OTP ke email. Coba beberapa saat lagi.',
+      );
+    }
+
+    return ok(c, {
+      requiresOtp: true,
+      challengeId: challenge.challengeId,
+      emailMasked: challenge.emailMasked,
+      expiresIn: challenge.expiresIn,
+      deliveryChannel: challenge.deliveryChannel,
+    });
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    console.error('[AuthOtpLoginRequestError]', err);
+    return fail(c, 500, 'OTP_REQUEST_FAILED', 'Gagal mengirim kode OTP login.');
+  }
+});
+
+// POST /api/v1/auth/otp/login/verify (tukar challengeId + OTP 6 digit menjadi JWT session)
+auth.post('/otp/login/verify', validateJson(otpVerifySchema), async (c) => {
+  const { challengeId, code } = c.req.valid('json');
+  const ip = getClientIp(c);
+
+  try {
+    await enforceRateLimit({
+      keyPrefix: 'auth:otp-verify',
+      identifier: `${ip}:${challengeId}`,
+    });
+
+    const verified = await verifyAndConsumeOtpChallenge({
+      challengeId,
+      code,
+      purpose: 'login',
+    });
+
+    if (!verified.ok) {
+      return fail(c, verified.status, verified.code, verified.message);
+    }
+
+    const rows = await sql`
+      SELECT id, email, password_hash, full_name, avatar_url, google_id, email_verified, timezone, created_at, updated_at
+      FROM users
+      WHERE id = ${verified.record.user_id}::uuid
+      LIMIT 1
+    `;
+
+    if (rows.length === 0) {
+      return fail(c, 404, 'USER_NOT_FOUND', 'Akun tidak ditemukan.');
+    }
+
+    const userRow = rows[0] as DbUserRow;
+    const tokens = await issueSessionTokens(
+      userRow.id,
+      c.req.header('user-agent') ?? null,
+      ip,
+    );
+
+    return ok(c, {
+      user: serializeUser(userRow),
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      expiresIn: tokens.expiresIn,
+    });
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    console.error('[AuthOtpLoginVerifyError]', err);
+    return fail(c, 500, 'OTP_VERIFY_FAILED', 'Gagal memverifikasi kode OTP.');
   }
 });
 

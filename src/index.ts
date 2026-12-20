@@ -14,6 +14,7 @@ import authRoutes from './routes/auth.js';
 import chatRoutes from './routes/chat.js';
 import healthRoutes from './routes/health.js';
 import homeRoutes from './routes/home.js';
+import moviesRoutes from './routes/movies.js';
 import remindersRoutes from './routes/reminders.js';
 import todoCategoriesRoutes from './routes/todoCategories.js';
 import todosRoutes from './routes/todos.js';
@@ -51,6 +52,7 @@ app.route('/api/v1/todos', todosRoutes);
 app.route('/api/v1/todo-categories', todoCategoriesRoutes);
 app.route('/api/v1/chat', chatRoutes);
 app.route('/api/v1/home', homeRoutes);
+app.route('/api/v1/movies', moviesRoutes);
 app.route('/api/v1/reminders', remindersRoutes);
 app.route('/api/v1/ai', aiRoutes);
 
