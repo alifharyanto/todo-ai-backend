@@ -71,6 +71,9 @@ interface DbUserRow {
   google_id: string | null;
   email_verified: boolean;
   timezone: string;
+  is_banned?: boolean;
+  banned_reason?: string | null;
+  banned_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -85,8 +88,21 @@ export function serializeUser(row: DbUserRow) {
     hasGoogleLinked: Boolean(row.google_id),
     emailVerified: row.email_verified,
     timezone: row.timezone,
+    isBanned: Boolean(row.is_banned),
+    bannedReason: row.banned_reason ?? null,
+    bannedAt: row.banned_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+function buildBanError(reasonRaw: string | null | undefined) {
+  const reason = (reasonRaw ?? '').trim();
+  return {
+    message: reason
+      ? `Akun Anda telah dibanned. Alasan: ${reason}`
+      : 'Akun Anda telah dibanned oleh administrator.',
+    details: reason ? { reason: [reason] } : undefined,
   };
 }
 
@@ -155,6 +171,13 @@ auth.post('/register', validateJson(registerSchema), async (c) => {
     `;
 
     const userRow = createdRows[0] as DbUserRow;
+    // Tandai akun baru untuk masuk ke onboarding personalisasi AI FX Movie
+    await sql`
+      INSERT INTO user_movie_personalization (user_id, status)
+      VALUES (${userRow.id}::uuid, 'pending')
+      ON CONFLICT (user_id) DO NOTHING
+    `.catch(() => {});
+
     const tokens = await issueSessionTokens(
       userRow.id,
       c.req.header('user-agent') ?? null,
@@ -191,7 +214,7 @@ auth.post('/login', validateJson(loginSchema), async (c) => {
     });
 
     const rows = await sql`
-      SELECT id, email, password_hash, full_name, avatar_url, google_id, email_verified, timezone, created_at, updated_at
+      SELECT id, email, password_hash, full_name, avatar_url, google_id, email_verified, timezone, is_banned, banned_reason, banned_at, created_at, updated_at
       FROM users
       WHERE email = ${normalizedEmail}
       LIMIT 1
@@ -209,6 +232,11 @@ auth.post('/login', validateJson(loginSchema), async (c) => {
     const validPassword = await verifyPassword(body.password, userRow.password_hash);
     if (!validPassword) {
       return fail(c, 401, 'INVALID_CREDENTIALS', 'Email atau password salah.');
+    }
+
+    if (userRow.is_banned) {
+      const ban = buildBanError(userRow.banned_reason);
+      return fail(c, 403, 'ACCOUNT_BANNED', ban.message, ban.details);
     }
 
     const tokens = await issueSessionTokens(
@@ -238,6 +266,151 @@ const otpVerifySchema = z.object({
     .regex(/^\d{6}$/, 'Kode OTP harus 6 digit angka.'),
 });
 
+// POST /api/v1/auth/otp/register/request (validasi pendaftaran & kirim kode OTP ke email)
+auth.post('/otp/register/request', validateJson(registerSchema), async (c) => {
+  const body = c.req.valid('json');
+  const normalizedEmail = body.email.toLowerCase();
+  const ip = getClientIp(c);
+
+  try {
+    await enforceRateLimit({
+      keyPrefix: 'auth:otp-register',
+      identifier: `${ip}:${normalizedEmail}`,
+    });
+
+    const existingRows = await sql`
+      SELECT id, email_verified, google_id
+      FROM users
+      WHERE email = ${normalizedEmail}
+      LIMIT 1
+    `;
+
+    const passwordHash = await hashPassword(body.password);
+    let userId: string;
+
+    if (existingRows.length > 0) {
+      const existing = existingRows[0] as {
+        id: string;
+        email_verified: boolean;
+        google_id: string | null;
+      };
+      if (existing.email_verified || existing.google_id) {
+        return fail(c, 409, 'EMAIL_EXISTS', 'Email sudah terdaftar. Silakan masuk.');
+      }
+      // Akun sebelumnya belum terverifikasi -> perbarui nama/password lalu kirim OTP baru
+      await sql`
+        UPDATE users
+        SET full_name = ${body.fullName}, password_hash = ${passwordHash}, updated_at = NOW()
+        WHERE id = ${existing.id}::uuid
+      `;
+      userId = existing.id;
+    } else {
+      const createdRows = await sql`
+        INSERT INTO users (email, password_hash, full_name, email_verified)
+        VALUES (${normalizedEmail}, ${passwordHash}, ${body.fullName}, FALSE)
+        RETURNING id
+      `;
+      userId = String(createdRows[0].id);
+    }
+
+    await sql`
+      INSERT INTO user_movie_personalization (user_id, status)
+      VALUES (${userId}::uuid, 'pending')
+      ON CONFLICT (user_id) DO NOTHING
+    `.catch(() => {});
+
+    const challenge = await createAndSendOtpChallenge({
+      userId,
+      targetEmail: normalizedEmail,
+      fullName: body.fullName,
+      purpose: 'register',
+    });
+
+    if (!challenge.delivered) {
+      return fail(
+        c,
+        502,
+        'OTP_DELIVERY_FAILED',
+        'Gagal mengirim kode OTP ke email. Pastikan alamat email benar dan coba lagi.',
+      );
+    }
+
+    return ok(c, {
+      requiresOtp: true,
+      challengeId: challenge.challengeId,
+      emailMasked: challenge.emailMasked,
+      expiresIn: challenge.expiresIn,
+      deliveryChannel: challenge.deliveryChannel,
+    });
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    console.error('[AuthOtpRegisterRequestError]', err);
+    return fail(c, 500, 'OTP_REQUEST_FAILED', 'Gagal mengirim kode OTP pendaftaran.');
+  }
+});
+
+// POST /api/v1/auth/otp/register/verify (verifikasi kode OTP pendaftaran & aktifkan akun + sesi login)
+auth.post('/otp/register/verify', validateJson(otpVerifySchema), async (c) => {
+  const { challengeId, code } = c.req.valid('json');
+  const ip = getClientIp(c);
+
+  try {
+    await enforceRateLimit({
+      keyPrefix: 'auth:otp-register-verify',
+      identifier: `${ip}:${challengeId}`,
+    });
+
+    const verified = await verifyAndConsumeOtpChallenge({
+      challengeId,
+      code,
+      purpose: 'register',
+    });
+
+    if (!verified.ok) {
+      return fail(c, verified.status, verified.code, verified.message);
+    }
+
+    const updatedRows = await sql`
+      UPDATE users
+      SET email_verified = TRUE, updated_at = NOW()
+      WHERE id = ${verified.record.user_id}::uuid
+      RETURNING id, email, password_hash, full_name, avatar_url, google_id, email_verified, timezone, is_banned, banned_reason, banned_at, created_at, updated_at
+    `;
+
+    if (updatedRows.length === 0) {
+      return fail(c, 404, 'USER_NOT_FOUND', 'Akun tidak ditemukan.');
+    }
+
+    const userRow = updatedRows[0] as DbUserRow;
+    await sql`
+      INSERT INTO user_movie_personalization (user_id, status)
+      VALUES (${userRow.id}::uuid, 'pending')
+      ON CONFLICT (user_id) DO NOTHING
+    `.catch(() => {});
+
+    const tokens = await issueSessionTokens(
+      userRow.id,
+      c.req.header('user-agent') ?? null,
+      ip,
+    );
+
+    return ok(
+      c,
+      {
+        user: serializeUser(userRow),
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        expiresIn: tokens.expiresIn,
+      },
+      201,
+    );
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    console.error('[AuthOtpRegisterVerifyError]', err);
+    return fail(c, 500, 'OTP_VERIFY_FAILED', 'Gagal memverifikasi kode OTP pendaftaran.');
+  }
+});
+
 // POST /api/v1/auth/otp/login/request (verifikasi email+password lalu kirim kode OTP)
 auth.post('/otp/login/request', validateJson(loginSchema), async (c) => {
   const body = c.req.valid('json');
@@ -251,7 +424,7 @@ auth.post('/otp/login/request', validateJson(loginSchema), async (c) => {
     });
 
     const rows = await sql`
-      SELECT id, email, password_hash, full_name
+      SELECT id, email, password_hash, full_name, is_banned, banned_reason
       FROM users
       WHERE email = ${normalizedEmail}
       LIMIT 1
@@ -266,6 +439,8 @@ auth.post('/otp/login/request', validateJson(loginSchema), async (c) => {
       email: string;
       password_hash: string | null;
       full_name: string;
+      is_banned: boolean;
+      banned_reason: string | null;
     };
 
     if (!userRow.password_hash) {
@@ -275,6 +450,11 @@ auth.post('/otp/login/request', validateJson(loginSchema), async (c) => {
     const validPassword = await verifyPassword(body.password, userRow.password_hash);
     if (!validPassword) {
       return fail(c, 401, 'INVALID_CREDENTIALS', 'Email atau password salah.');
+    }
+
+    if (userRow.is_banned) {
+      const ban = buildBanError(userRow.banned_reason);
+      return fail(c, 403, 'ACCOUNT_BANNED', ban.message, ban.details);
     }
 
     const challenge = await createAndSendOtpChallenge({
@@ -329,7 +509,7 @@ auth.post('/otp/login/verify', validateJson(otpVerifySchema), async (c) => {
     }
 
     const rows = await sql`
-      SELECT id, email, password_hash, full_name, avatar_url, google_id, email_verified, timezone, created_at, updated_at
+      SELECT id, email, password_hash, full_name, avatar_url, google_id, email_verified, timezone, is_banned, banned_reason, banned_at, created_at, updated_at
       FROM users
       WHERE id = ${verified.record.user_id}::uuid
       LIMIT 1
@@ -340,6 +520,10 @@ auth.post('/otp/login/verify', validateJson(otpVerifySchema), async (c) => {
     }
 
     const userRow = rows[0] as DbUserRow;
+    if (userRow.is_banned) {
+      const ban = buildBanError(userRow.banned_reason);
+      return fail(c, 403, 'ACCOUNT_BANNED', ban.message, ban.details);
+    }
     const tokens = await issueSessionTokens(
       userRow.id,
       c.req.header('user-agent') ?? null,
@@ -414,6 +598,17 @@ auth.post('/refresh', validateJson(refreshSchema), async (c) => {
         'REFRESH_TOKEN_EXPIRED',
         'Refresh token telah kedaluwarsa. Silakan masuk kembali.',
       );
+    }
+
+    const banRows = await sql`
+      SELECT is_banned, banned_reason
+      FROM users
+      WHERE id = ${tokenRow.user_id}::uuid
+      LIMIT 1
+    `;
+    if (banRows.length > 0 && (banRows[0] as { is_banned: boolean }).is_banned) {
+      const ban = buildBanError((banRows[0] as { banned_reason: string | null }).banned_reason);
+      return fail(c, 403, 'ACCOUNT_BANNED', ban.message, ban.details);
     }
 
     const nextTokens = await issueSessionTokens(

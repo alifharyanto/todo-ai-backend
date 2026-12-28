@@ -52,3 +52,30 @@ export async function verifyAccessToken(token: string): Promise<string> {
   }
   return payload.sub;
 }
+
+export async function signAdminToken(email: string): Promise<AccessTokenResult> {
+  const env = getEnv();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ttlSec = 12 * 60 * 60;
+  const payload = {
+    sub: email.trim().toLowerCase(),
+    type: 'admin',
+    iat: nowSec,
+    exp: nowSec + ttlSec,
+  };
+  const token = await sign(payload, env.JWT_ACCESS_SECRET, 'HS256');
+  return { token, expiresIn: ttlSec };
+}
+
+export async function verifyAdminToken(token: string): Promise<string> {
+  const env = getEnv();
+  const payload = await verify(token, env.JWT_ACCESS_SECRET, 'HS256');
+  if (
+    typeof payload.sub !== 'string' ||
+    !payload.sub ||
+    payload.type !== 'admin'
+  ) {
+    throw new Error('Payload token admin tidak valid');
+  }
+  return payload.sub;
+}

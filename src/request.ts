@@ -4,6 +4,9 @@ import { getEnv, getExtraAllowedOrigins } from './config/env.js';
 
 // Isi URL frontend yang diizinkan mengakses API dari browser di sini
 export const URL_PERMISSIONS: string[] = [
+  'http://localhost:3000',
+  'http://localhost:3001',
+  'http://localhost:5173',
   'http://localhost:8081',
   'http://localhost:19006',
   'https://fx-developer.vercel.app',

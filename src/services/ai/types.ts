@@ -8,7 +8,8 @@ export type AiTaskKind =
   | 'analyze'
   | 'extract'
   | 'search_decide'
-  | 'shortcuts';
+  | 'shortcuts'
+  | 'movie_personalization';
 
 export type AiPart =
   | { type: 'text'; text: string }

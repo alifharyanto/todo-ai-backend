@@ -1,5 +1,7 @@
 import { Hono } from 'hono';
 import { getEnv } from '../config/env.js';
+import { sql } from '../db.js';
+import { verifyAccessToken } from '../lib/crypto.js';
 import { fail, ok } from '../lib/response.js';
 import { requireAuth } from '../middleware/auth.js';
 import type { AppEnv } from '../types/hono.js';
@@ -421,96 +423,580 @@ function dedupeMedia(items: ReturnType<typeof mapMediaItem>[]) {
   return out;
 }
 
+interface EditorialShelf {
+  key: string;
+  title: string;
+  badgeLabel?: string;
+  showRank?: boolean;
+  aiCurated?: boolean;
+  aiReason?: string;
+  items: ReturnType<typeof mapMediaItem>[];
+}
+
+interface StoredAiShelfSpec {
+  key: string;
+  title: string;
+  mediaType: 'movie' | 'tv';
+  withGenres?: string;
+  withOriginCountry?: string;
+  withOriginalLanguage?: string;
+  sortBy?: 'popularity.desc' | 'vote_average.desc';
+  reason?: string;
+  suggestedTitles?: string[];
+}
+
+async function getUserPersonalizationSpecs(authHeader?: string): Promise<StoredAiShelfSpec[]> {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return [];
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) return [];
+  try {
+    const userId = await verifyAccessToken(token);
+    const rows = await sql`
+      SELECT status, enabled, ai_shelves
+      FROM user_movie_personalization
+      WHERE user_id = ${userId}::uuid
+        AND status = 'completed'
+        AND enabled = TRUE
+      LIMIT 1
+    `;
+    const row = rows[0] as { ai_shelves?: unknown } | undefined;
+    if (!row || !Array.isArray(row.ai_shelves)) return [];
+    return row.ai_shelves.slice(0, 5) as StoredAiShelfSpec[];
+  } catch {
+    return [];
+  }
+}
+
+async function getUserFavoriteGenres(authHeader?: string): Promise<string[]> {
+  if (!authHeader || !authHeader.startsWith('Bearer ')) return [];
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) return [];
+  try {
+    const userId = await verifyAccessToken(token);
+    // Bila user menonaktifkan personalisasi, kembalikan kosong agar beranda memakai katalog standar
+    const prefRows = await sql`
+      SELECT enabled
+      FROM user_movie_personalization
+      WHERE user_id = ${userId}::uuid
+      LIMIT 1
+    `;
+    if (prefRows[0] && (prefRows[0] as { enabled?: boolean }).enabled === false) {
+      return [];
+    }
+
+    const [wlRows, ratingRows] = await Promise.all([
+      sql`
+        SELECT item_json
+        FROM user_movie_watchlist
+        WHERE user_id = ${userId}::uuid
+        ORDER BY created_at DESC
+        LIMIT 30
+      `,
+      sql`
+        SELECT media_id, media_type
+        FROM user_movie_ratings
+        WHERE user_id = ${userId}::uuid
+          AND rating IN ('like', 'love')
+        ORDER BY updated_at DESC
+        LIMIT 30
+      `,
+    ]);
+
+    const freq = new Map<number, number>();
+    const likedIds = new Set<string>(
+      ratingRows.map((r) => {
+        const row = r as { media_type: string; media_id: number };
+        return `${row.media_type}:${row.media_id}`;
+      }),
+    );
+
+    for (const r of wlRows) {
+      const item = (r as { item_json?: { genreIds?: number[]; mediaType?: string; id?: number } }).item_json;
+      if (!item || !Array.isArray(item.genreIds)) continue;
+      const weight = likedIds.has(`${item.mediaType}:${item.id}`) ? 2 : 1;
+      for (const gid of item.genreIds) {
+        if (typeof gid === 'number' && gid > 0) {
+          freq.set(gid, (freq.get(gid) ?? 0) + weight);
+        }
+      }
+    }
+
+    return Array.from(freq.entries())
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 2)
+      .map(([gid]) => String(gid));
+  } catch {
+    return [];
+  }
+}
+
 // GET /api/v1/movies/catalog
 movies.get('/catalog', async (c) => {
   const lang = resolveLang(c.req.query('lang'));
-  const genreSpecs = [
-    { key: 'action', id: '28' },
-    { key: 'horror', id: '27' },
-    { key: 'thriller', id: '53' },
-    { key: 'drama', id: '18' },
-    { key: 'comedy', id: '35' },
-    { key: 'romance', id: '10749' },
-    { key: 'adventure', id: '12' },
-    { key: 'scifi', id: '878' },
-    { key: 'animation', id: '16' },
-    { key: 'crime', id: '80' },
-    { key: 'mystery', id: '9648' },
-    { key: 'documentary', id: '99' },
-  ] as const;
+  const isEn = lang === 'en-US';
+  const authHeader = c.req.header('authorization');
+
+  const today = new Date();
+  const sixtyDaysAgo = new Date(today.getTime() - 60 * 24 * 60 * 60 * 1000);
+  const toIsoDate = (d: Date) => d.toISOString().slice(0, 10);
+  const gteRecent = toIsoDate(sixtyDaysAgo);
+  const lteToday = toIsoDate(today);
+
+  const safeFetch = (endpoint: string, params: Record<string, string | number | boolean | undefined>) =>
+    tmdbRequest<{ results: TmdbRawResult[] }>(endpoint, { ...params, language: lang }).catch(() => ({
+      results: [] as TmdbRawResult[],
+    }));
+
+  const withPoster = (items: ReturnType<typeof mapMediaItem>[]) =>
+    items.filter((x) => Boolean(x.posterPath || x.backdropPath));
 
   try {
+    const favGenresPromise = getUserFavoriteGenres(authHeader);
+    const aiShelfSpecsPromise = getUserPersonalizationSpecs(authHeader);
+
     const [
       trendingRes,
       popularMoviesRes,
       nowPlayingIdRes,
       localIdMoviesRes,
+      upcomingRes,
+      newlyAddedRes,
       popularTvRes,
       topSeriesRes,
+      onTheAirRes,
+      kdramaRes,
+      kmoviesRes,
+      asianDramaRes,
       animeRes,
-      indonesianRes,
-      familyRes,
-      ...genreResults
+      hollywoodRes,
+      familyNightRes,
+      twistThrillerRes,
+      horrorNightRes,
+      romanceBaperRes,
+      nonstopActionRes,
+      scifiFantasyRes,
+      trueHistoryRes,
+      quickWatchRes,
+      allTimeBestRes,
+      documentaryRes,
+      intlDramaTvRes,
+      idActionRes,
+      idRomanceRes,
+      idThrillerRes,
+      krActionRes,
+      krRomanceRes,
+      krThrillerRes,
+      favGenres,
+      aiShelfSpecs,
     ] = await Promise.all([
-      tmdbRequest<{ results: TmdbRawResult[] }>('/trending/all/week', { language: lang }),
-      tmdbRequest<{ results: TmdbRawResult[] }>('/movie/popular', { region: 'ID', language: lang }),
-      tmdbRequest<{ results: TmdbRawResult[] }>('/movie/now_playing', { region: 'ID', language: lang }),
-      tmdbRequest<{ results: TmdbRawResult[] }>('/discover/movie', {
+      safeFetch('/trending/all/week', {}),
+      safeFetch('/movie/popular', { region: 'ID' }),
+      safeFetch('/movie/now_playing', { region: 'ID' }),
+      safeFetch('/discover/movie', {
         with_origin_country: 'ID',
         sort_by: 'popularity.desc',
-        language: lang,
       }),
-      tmdbRequest<{ results: TmdbRawResult[] }>('/tv/popular', { language: lang }),
-      tmdbRequest<{ results: TmdbRawResult[] }>('/tv/top_rated', { language: lang }),
-      tmdbRequest<{ results: TmdbRawResult[] }>('/discover/tv', {
+      safeFetch('/movie/upcoming', { region: 'ID' }),
+      safeFetch('/discover/movie', {
+        'primary_release_date.gte': gteRecent,
+        'primary_release_date.lte': lteToday,
+        sort_by: 'popularity.desc',
+        'vote_count.gte': 10,
+      }),
+      safeFetch('/tv/popular', {}),
+      safeFetch('/tv/top_rated', {}),
+      safeFetch('/tv/on_the_air', {}),
+      safeFetch('/discover/tv', {
+        with_origin_country: 'KR',
+        sort_by: 'popularity.desc',
+      }),
+      safeFetch('/discover/movie', {
+        with_original_language: 'ko',
+        sort_by: 'popularity.desc',
+      }),
+      safeFetch('/discover/tv', {
+        with_origin_country: 'CN|TW|TH',
+        sort_by: 'popularity.desc',
+      }),
+      safeFetch('/discover/tv', {
         with_genres: '16',
         with_original_language: 'ja',
         sort_by: 'popularity.desc',
-        language: lang,
       }),
-      tmdbRequest<{ results: TmdbRawResult[] }>('/discover/movie', {
-        with_original_language: 'id',
+      safeFetch('/discover/movie', {
+        with_original_language: 'en',
         sort_by: 'popularity.desc',
-        language: lang,
+        'vote_count.gte': 1500,
       }),
-      tmdbRequest<{ results: TmdbRawResult[] }>('/discover/movie', {
+      safeFetch('/discover/movie', {
         with_genres: '10751',
         sort_by: 'popularity.desc',
-        language: lang,
       }),
-      ...genreSpecs.map((g) =>
-        tmdbRequest<{ results: TmdbRawResult[] }>('/discover/movie', {
-          with_genres: g.id,
-          sort_by: 'popularity.desc',
-          language: lang,
-        }).catch(() => ({ results: [] as TmdbRawResult[] })),
-      ),
+      safeFetch('/discover/movie', {
+        with_genres: '53|9648|80',
+        'vote_average.gte': 6.6,
+        'vote_count.gte': 150,
+        sort_by: 'popularity.desc',
+      }),
+      safeFetch('/discover/movie', {
+        with_genres: '27',
+        sort_by: 'popularity.desc',
+      }),
+      safeFetch('/discover/movie', {
+        with_genres: '10749',
+        sort_by: 'popularity.desc',
+      }),
+      safeFetch('/discover/movie', {
+        with_genres: '28',
+        sort_by: 'popularity.desc',
+      }),
+      safeFetch('/discover/movie', {
+        with_genres: '878|14',
+        sort_by: 'popularity.desc',
+      }),
+      safeFetch('/discover/movie', {
+        with_genres: '36',
+        sort_by: 'popularity.desc',
+        'vote_count.gte': 100,
+      }),
+      safeFetch('/discover/movie', {
+        'with_runtime.lte': 100,
+        'with_runtime.gte': 65,
+        'vote_count.gte': 300,
+        sort_by: 'popularity.desc',
+      }),
+      safeFetch('/discover/movie', {
+        sort_by: 'vote_average.desc',
+        'vote_count.gte': 2000,
+      }),
+      safeFetch('/discover/movie', {
+        with_genres: '99',
+        sort_by: 'popularity.desc',
+      }),
+      safeFetch('/discover/tv', {
+        with_genres: '18',
+        without_origin_country: 'KR,ID,JP,CN,TW,TH',
+        'vote_count.gte': 150,
+        sort_by: 'vote_average.desc',
+      }),
+      safeFetch('/discover/movie', {
+        with_origin_country: 'ID',
+        with_genres: '28|12',
+        sort_by: 'vote_average.desc',
+      }),
+      safeFetch('/discover/movie', {
+        with_origin_country: 'ID',
+        with_genres: '10749',
+        sort_by: 'vote_average.desc',
+      }),
+      safeFetch('/discover/movie', {
+        with_origin_country: 'ID',
+        with_genres: '53',
+        sort_by: 'vote_average.desc',
+      }),
+      safeFetch('/discover/movie', {
+        with_origin_country: 'KR',
+        with_genres: '28|12',
+        sort_by: 'vote_average.desc',
+      }),
+      safeFetch('/discover/movie', {
+        with_origin_country: 'KR',
+        with_genres: '10749',
+        sort_by: 'vote_average.desc',
+      }),
+      safeFetch('/discover/movie', {
+        with_origin_country: 'KR',
+        with_genres: '53',
+        sort_by: 'vote_average.desc',
+      }),
+      favGenresPromise,
+      aiShelfSpecsPromise,
     ]);
 
-    const trending = (trendingRes.results ?? [])
-      .filter((r) => r.media_type === 'movie' || r.media_type === 'tv')
-      .map((r) => mapMediaItem(r, r.media_type === 'tv' ? 'tv' : 'movie'));
-    const popularMovies = (popularMoviesRes.results ?? []).map((r) => mapMediaItem(r, 'movie'));
-    const nowPlayingId = (nowPlayingIdRes.results ?? []).map((r) => mapMediaItem(r, 'movie'));
-    const localIdMovies = (localIdMoviesRes.results ?? []).map((r) => mapMediaItem(r, 'movie'));
-    const popularTv = (popularTvRes.results ?? []).map((r) => mapMediaItem(r, 'tv'));
-    const topSeries = (topSeriesRes.results ?? []).map((r) => mapMediaItem(r, 'tv'));
-    const anime = (animeRes.results ?? []).map((r) => mapMediaItem(r, 'tv'));
-    const indonesian = (indonesianRes.results ?? []).map((r) => mapMediaItem(r, 'movie'));
-    const family = (familyRes.results ?? []).map((r) => mapMediaItem(r, 'movie'));
+    const trending = withPoster(
+      (trendingRes.results ?? [])
+        .filter((r) => r.media_type === 'movie' || r.media_type === 'tv')
+        .map((r) => mapMediaItem(r, r.media_type === 'tv' ? 'tv' : 'movie')),
+    );
+    const popularMovies = withPoster((popularMoviesRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const nowPlayingId = withPoster((nowPlayingIdRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const localIdMovies = withPoster((localIdMoviesRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const upcoming = withPoster((upcomingRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const newlyAdded = withPoster((newlyAddedRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const popularTv = withPoster((popularTvRes.results ?? []).map((r) => mapMediaItem(r, 'tv')));
+    const topSeries = withPoster((topSeriesRes.results ?? []).map((r) => mapMediaItem(r, 'tv')));
+    const onTheAir = withPoster((onTheAirRes.results ?? []).map((r) => mapMediaItem(r, 'tv')));
+    const kdrama = withPoster((kdramaRes.results ?? []).map((r) => mapMediaItem(r, 'tv')));
+    const kmovies = withPoster((kmoviesRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const asianDrama = withPoster((asianDramaRes.results ?? []).map((r) => mapMediaItem(r, 'tv')));
+    const anime = withPoster((animeRes.results ?? []).map((r) => mapMediaItem(r, 'tv')));
+    const hollywood = withPoster((hollywoodRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const familyNight = withPoster((familyNightRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const twistThriller = withPoster((twistThrillerRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const horrorNight = withPoster((horrorNightRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const romanceBaper = withPoster((romanceBaperRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const nonstopAction = withPoster((nonstopActionRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const scifiFantasy = withPoster((scifiFantasyRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const trueHistory = withPoster((trueHistoryRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const quickWatch = withPoster((quickWatchRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const allTimeBest = withPoster((allTimeBestRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const documentary = withPoster((documentaryRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const intlDramaTv = withPoster((intlDramaTvRes.results ?? []).map((r) => mapMediaItem(r, 'tv')));
+    const idAction = withPoster((idActionRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const idRomance = withPoster((idRomanceRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const idThriller = withPoster((idThrillerRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const krAction = withPoster((krActionRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const krRomance = withPoster((krRomanceRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+    const krThriller = withPoster((krThrillerRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
 
-    // Realtime Top 10 Populer di Indonesia: gabungan film tayang di ID + produksi lokal terpopuler
-    const popularIndonesia = dedupeMedia([
-      ...nowPlayingId.slice(0, 6),
-      ...localIdMovies.slice(0, 6),
-      ...popularMovies.slice(0, 6),
-    ]).slice(0, 10);
+    // Prioritas: 1) Indonesia -> 2) Korea -> 3) Internasional, diurutkan sesuai rating + acak ringan
+    // Maksimal 20 film per kategori, minimal 8 film per kategori.
+    const isIndo = (item: ReturnType<typeof mapMediaItem>) =>
+      item.originalLanguage === 'id' || Boolean(item.originCountry?.includes('ID'));
+    const isKorea = (item: ReturnType<typeof mapMediaItem>) =>
+      item.originalLanguage === 'ko' || Boolean(item.originCountry?.includes('KR'));
 
-    const genreShelves: Record<string, ReturnType<typeof mapMediaItem>[]> = {};
-    genreSpecs.forEach((g, idx) => {
-      const rows = genreResults[idx]?.results ?? [];
-      genreShelves[g.key] = rows.slice(0, 12).map((r) => mapMediaItem(r, 'movie'));
-    });
+    const sortByRatingWithShuffle = (list: ReturnType<typeof mapMediaItem>[]) =>
+      [...list]
+        .map((item) => ({
+          item,
+          score: (item.voteAverage || 0) + Math.random() * 1.6,
+        }))
+        .sort((a, b) => b.score - a.score)
+        .map((x) => x.item);
+
+    const buildPrioritizedShelfItems = (
+      sources: ReturnType<typeof mapMediaItem>[][],
+      maxItems = 20,
+    ) => {
+      const merged = dedupeMedia(sources.flat());
+      const idTier = sortByRatingWithShuffle(merged.filter(isIndo));
+      const krTier = sortByRatingWithShuffle(merged.filter((x) => !isIndo(x) && isKorea(x)));
+      const intlTier = sortByRatingWithShuffle(merged.filter((x) => !isIndo(x) && !isKorea(x)));
+      return [...idTier, ...krTier, ...intlTier].slice(0, maxItems);
+    };
+
+    // Personalisasi "Kami Rasa Kamu Akan Suka Ini" dari genre favorit user di Neon DB
+    let forYouItems = buildPrioritizedShelfItems([localIdMovies, kmovies, trending, popularMovies], 20);
+    if (favGenres.length > 0) {
+      const personalizedRes = await safeFetch('/discover/movie', {
+        with_genres: favGenres.join('|'),
+        sort_by: 'popularity.desc',
+        'vote_count.gte': 50,
+      });
+      const personalized = withPoster((personalizedRes.results ?? []).map((r) => mapMediaItem(r, 'movie')));
+      if (personalized.length >= 8) {
+        forYouItems = buildPrioritizedShelfItems([personalized, localIdMovies, kmovies], 20);
+      }
+    }
+
+    // Realtime Top 10 Populer di Indonesia (prioritas ID -> KR -> Internasional)
+    const popularIndonesia = buildPrioritizedShelfItems(
+      [nowPlayingId.slice(0, 8), localIdMovies.slice(0, 8), kmovies.slice(0, 4), popularMovies.slice(0, 6)],
+      10,
+    );
+
+    const favoritesItems = buildPrioritizedShelfItems(
+      [localIdMovies, nowPlayingId, kdrama, kmovies, allTimeBest, popularMovies],
+      20,
+    );
+
+    const asiaTvItems = buildPrioritizedShelfItems([kdrama, asianDrama, anime], 20);
+
+    const actionAdvItems = buildPrioritizedShelfItems([idAction, krAction, nonstopAction], 20);
+    const romanceItems = buildPrioritizedShelfItems([idRomance, krRomance, romanceBaper], 20);
+    const thrillerItems = buildPrioritizedShelfItems([idThriller, krThriller, twistThriller], 20);
+
+    // Fetch rak personalisasi AI milik user (jika ada), campurkan dengan rak kurasi kita
+    let aiCuratedShelves: EditorialShelf[] = [];
+    if (aiShelfSpecs.length > 0) {
+      const resolvedAi = await Promise.all(
+        aiShelfSpecs.map(async (spec): Promise<EditorialShelf | null> => {
+          const mediaType: 'movie' | 'tv' = spec.mediaType === 'tv' ? 'tv' : 'movie';
+          const endpoint = mediaType === 'tv' ? '/discover/tv' : '/discover/movie';
+          const params: Record<string, string | number | boolean | undefined> = {
+            sort_by: spec.sortBy === 'vote_average.desc' ? 'vote_average.desc' : 'popularity.desc',
+            'vote_count.gte': spec.withOriginCountry === 'ID' ? 10 : spec.sortBy === 'vote_average.desc' ? 120 : 50,
+            'vote_average.gte': spec.sortBy === 'vote_average.desc' ? 6.5 : 5.5,
+          };
+          if (spec.withGenres) params.with_genres = spec.withGenres;
+          if (spec.withOriginCountry) params.with_origin_country = spec.withOriginCountry;
+          if (spec.withOriginalLanguage) params.with_original_language = spec.withOriginalLanguage;
+
+          const primaryRes = await safeFetch(endpoint, params);
+          let items = withPoster((primaryRes.results ?? []).map((r) => mapMediaItem(r, mediaType)))
+            .filter((x) => !x.adult && Boolean(x.backdropPath) && x.year !== '—');
+
+          // Bila ada judul spesifik hasil riset tren internet, cari ketat di TMDB & taruh di depan
+          if (spec.suggestedTitles && spec.suggestedTitles.length > 0) {
+            const searched = await Promise.all(
+              spec.suggestedTitles.slice(0, 10).map(async (rawTitle) => {
+                const q = rawTitle.trim().toLowerCase();
+                const res = await safeFetch('/search/multi', { query: rawTitle, include_adult: false });
+                const candidates = (res.results ?? [])
+                  .filter(
+                    (r) =>
+                      (r.media_type === 'movie' || r.media_type === 'tv') &&
+                      !r.adult &&
+                      Boolean(r.poster_path) &&
+                      Boolean(r.backdrop_path) &&
+                      (r.vote_average ?? 0) >= 5.5 &&
+                      (r.popularity ?? 0) >= 2,
+                  )
+                  .sort((a, b) => {
+                    const nameA = (a.title || a.name || '').trim().toLowerCase();
+                    const nameB = (b.title || b.name || '').trim().toLowerCase();
+                    const score = (n: string, r: TmdbRawResult) =>
+                      (n === q ? 100 : n.startsWith(q) ? 50 : 0) +
+                      Math.min(40, (r.popularity ?? 0) / 5) +
+                      (r.vote_average ?? 0) * 3;
+                    return score(nameB, b) - score(nameA, a);
+                  });
+                const hit = candidates[0];
+                return hit ? mapMediaItem(hit, hit.media_type === 'tv' ? 'tv' : 'movie') : null;
+              }),
+            );
+            const matched = searched.filter((x): x is ReturnType<typeof mapMediaItem> => x !== null);
+            if (matched.length > 0) {
+              items = dedupeMedia([...matched, ...items]);
+            }
+          }
+
+          // Jika filter terlalu sempit (< 8 judul), longgarkan agar tetap terisi 8–20 judul berkualitas
+          if (items.length < 8 && (spec.withOriginCountry || spec.withOriginalLanguage)) {
+            const broaderParams: Record<string, string | number | boolean | undefined> = {
+              sort_by: 'popularity.desc',
+              'vote_count.gte': 50,
+            };
+            if (spec.withGenres) broaderParams.with_genres = spec.withGenres;
+            const broaderRes = await safeFetch(endpoint, broaderParams);
+            items = buildPrioritizedShelfItems(
+              [
+                items,
+                withPoster((broaderRes.results ?? []).map((r) => mapMediaItem(r, mediaType))).filter(
+                  (x) => !x.adult && Boolean(x.backdropPath),
+                ),
+              ],
+              20,
+            );
+          } else {
+            items = buildPrioritizedShelfItems([items], 20);
+          }
+
+          if (items.length < 8) return null;
+          return {
+            key: spec.key || `for-you-${mediaType}`,
+            title: spec.title,
+            items,
+          };
+        }),
+      );
+      aiCuratedShelves = resolvedAi.filter((s): s is EditorialShelf => s !== null);
+    }
+
+    const shelves: EditorialShelf[] = [
+      ...aiCuratedShelves,
+      {
+        key: 'for-you',
+        title: isEn ? "We Think You'll Love These" : 'Kami Rasa Kamu Akan Suka Ini',
+        items: forYouItems,
+      },
+      {
+        key: 'favorites',
+        title: isEn ? 'Fan Favorites' : 'Favorit Banyak Orang',
+        items: favoritesItems,
+      },
+      {
+        key: 'kdrama',
+        title: isEn ? 'Korean TV Shows' : 'Acara TV Korea',
+        items: sortByRatingWithShuffle(dedupeMedia(kdrama)).slice(0, 20),
+      },
+      {
+        key: 'indonesian-movies',
+        title: isEn ? 'Indonesian Movies' : 'Film Indonesia',
+        items: sortByRatingWithShuffle(dedupeMedia([...localIdMovies, ...nowPlayingId.filter(isIndo)])).slice(0, 20),
+      },
+      {
+        key: 'action-adventure',
+        title: isEn ? 'Action & Adventure Movies' : 'Film Laga & Petualangan',
+        items: actionAdvItems,
+      },
+      {
+        key: 'asian-tv',
+        title: isEn ? 'Asian TV Shows' : 'Acara TV Asia',
+        items: asiaTvItems,
+      },
+      {
+        key: 'romance',
+        title: isEn ? 'Romantic Movies' : 'Film Romantis',
+        items: romanceItems,
+      },
+      {
+        key: 'thriller',
+        title: isEn ? 'Thriller Movies' : 'Film Thriller',
+        items: thrillerItems,
+      },
+      {
+        key: 'intl-drama-tv',
+        title: isEn ? 'International TV Dramas' : 'Acara TV Drama Internasional',
+        items: sortByRatingWithShuffle(dedupeMedia(intlDramaTv)).slice(0, 20),
+      },
+      {
+        key: 'newly-added',
+        title: isEn ? 'Newly Added' : 'Baru Ditambahkan',
+        items: buildPrioritizedShelfItems([newlyAdded], 20),
+      },
+      {
+        key: 'on-the-air',
+        title: isEn ? 'New Episodes & On-Going Series' : 'Serial On-Going & Episode Baru',
+        items: buildPrioritizedShelfItems([onTheAir], 20),
+      },
+      {
+        key: 'anime',
+        title: isEn ? 'Anime & Japanese Series' : 'Anime & Serial Jepang',
+        items: sortByRatingWithShuffle(dedupeMedia(anime)).slice(0, 20),
+      },
+      {
+        key: 'horror-night',
+        title: isEn ? 'Horror & Supernatural Night' : 'Malam Horor & Supranatural',
+        items: buildPrioritizedShelfItems([horrorNight], 20),
+      },
+      {
+        key: 'family-night',
+        title: isEn ? 'Family Movie Night' : 'Malam Kumpul-Kumpul Keluarga',
+        items: buildPrioritizedShelfItems([familyNight], 20),
+      },
+      {
+        key: 'scifi-fantasy',
+        title: isEn ? 'Sci-Fi & Fantasy Worlds' : 'Dunia Fantasi & Fiksi Ilmiah',
+        items: buildPrioritizedShelfItems([scifiFantasy], 20),
+      },
+      {
+        key: 'upcoming',
+        title: isEn ? 'Coming Soon' : 'Segera Tayang',
+        items: buildPrioritizedShelfItems([upcoming], 20),
+      },
+      {
+        key: 'quick-watch',
+        title: isEn ? 'Quick Watches (Under 100 min)' : 'Tontonan Cepat (< 100 Menit)',
+        items: buildPrioritizedShelfItems([quickWatch], 20),
+      },
+      {
+        key: 'all-time-best',
+        title: isEn ? 'Highest Rated of All Time' : 'Rating Tertinggi Sepanjang Masa',
+        items: buildPrioritizedShelfItems([allTimeBest], 20),
+      },
+      {
+        key: 'true-history',
+        title: isEn ? 'Based on History & True Events' : 'Diangkat dari Kisah Nyata & Sejarah',
+        items: buildPrioritizedShelfItems([trueHistory], 20),
+      },
+      {
+        key: 'documentary',
+        title: isEn ? 'Documentaries & True Stories' : 'Dokumenter & Fakta Menarik',
+        items: buildPrioritizedShelfItems([documentary], 20),
+      },
+    ].filter((s) => s.items.length >= 8);
 
     const featured =
       trending.find((item) => Boolean(item.posterPath || item.backdropPath)) ??
@@ -526,9 +1012,10 @@ movies.get('/catalog', async (c) => {
       popularTv: popularTv.slice(0, 15),
       topSeries: topSeries.slice(0, 12),
       anime: anime.slice(0, 15),
-      indonesian: indonesian.slice(0, 15),
-      family: family.slice(0, 15),
-      genres: genreShelves,
+      indonesian: localIdMovies.slice(0, 15),
+      family: familyNight.slice(0, 15),
+      genres: {},
+      shelves,
     });
   } catch (err) {
     return handleTmdbError(c, err);

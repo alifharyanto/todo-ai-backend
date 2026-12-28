@@ -106,7 +106,7 @@ users.get('/me', async (c) => {
 
   try {
     const rows = await sql`
-      SELECT id, email, password_hash, full_name, avatar_url, google_id, email_verified, timezone, created_at, updated_at
+      SELECT id, email, password_hash, full_name, avatar_url, google_id, email_verified, timezone, is_banned, banned_reason, banned_at, created_at, updated_at
       FROM users
       WHERE id = ${userId}::uuid
       LIMIT 1
@@ -130,7 +130,7 @@ users.patch('/me', validateJson(updateProfileSchema), async (c) => {
 
   try {
     const rows = await sql`
-      SELECT id, email, password_hash, full_name, avatar_url, google_id, email_verified, timezone, created_at, updated_at
+      SELECT id, email, password_hash, full_name, avatar_url, google_id, email_verified, timezone, is_banned, banned_reason, banned_at, created_at, updated_at
       FROM users
       WHERE id = ${userId}::uuid
       LIMIT 1

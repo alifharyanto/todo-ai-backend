@@ -79,6 +79,10 @@ const envSchema = z.object({
 
   TMDB_API_KEY: z.string().optional().default(''),
   TMDB_READ_TOKEN: z.string().optional().default(''),
+
+  ADMIN_EMAIL: z.string().optional().default(''),
+  ADMIN_PASSWORD: z.string().optional().default(''),
+  BLOB_READ_WRITE_TOKEN: z.string().optional().default(''),
 });
 
 export type EnvConfig = z.infer<typeof envSchema>;
