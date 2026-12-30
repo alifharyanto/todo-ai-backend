@@ -44,8 +44,8 @@ export const INFORMATION_APP: BackendAppInfoConfig = {
   tagline: 'Streaming film, serial & anime',
   description: 'Pengalaman menonton film, serial, dan anime bergaya bioskop langsung dari FX Developer.',
   developer: 'FX Developer',
-  version: '3.0.0',
-  buildNumber: 'build.fxmovie.28.1226',
+  version: '4.0.0',
+  buildNumber: 'build.fxmovie.31.1226',
   buildType: 'com.fxmovie.android',
   contactEmail: 'fxdevelopers12@gmail.com',
   websiteUrl: 'fx-developer.vercel.app',
@@ -54,12 +54,12 @@ export const INFORMATION_APP: BackendAppInfoConfig = {
     android: {
       platformLabel: 'Android',
       packageId: 'com.fxmovie.android',
-      buildNumber: 'build.fxmovie.20.1226',
+      buildNumber: 'build.fxmovie.31.1226',
     },
     windows: {
       platformLabel: 'Windows',
       packageId: 'com.fxdeveloper.fxmovie',
-      buildNumber: 'build.fxmovie.win.28.1226',
+      buildNumber: 'build.fxmovie.win.31.1226',
     },
   },
   extraRows: {
@@ -91,7 +91,10 @@ export function buildServerAppInfo(opts: {
   };
 }) {
   const isEn = (opts.lang ?? '').toLowerCase().startsWith('en');
-  const isWindows = (opts.platform ?? opts.dbOverrides?.platform ?? '').toLowerCase() === 'windows';
+  const requestedPlatform = (opts.platform ?? '').trim().toLowerCase();
+  const isWindows =
+    requestedPlatform === 'windows' ||
+    (!requestedPlatform && (opts.dbOverrides?.platform ?? '').toLowerCase() === 'windows');
   const plat = isWindows ? INFORMATION_APP.platforms.windows : INFORMATION_APP.platforms.android;
   const db = opts.dbOverrides ?? {};
 
@@ -103,7 +106,7 @@ export function buildServerAppInfo(opts: {
     version: db.latestVersion?.trim() || INFORMATION_APP.version,
     buildNumber: db.buildNumber?.trim() || plat.buildNumber || INFORMATION_APP.buildNumber,
     buildType: plat.packageId,
-    platform: db.platform?.trim() || plat.platformLabel,
+    platform: requestedPlatform ? plat.platformLabel : db.platform?.trim() || plat.platformLabel,
     contactEmail: db.contactEmail?.trim() || INFORMATION_APP.contactEmail,
     websiteUrl: db.websiteUrl?.trim() || INFORMATION_APP.websiteUrl,
     license: db.license?.trim() || INFORMATION_APP.license,

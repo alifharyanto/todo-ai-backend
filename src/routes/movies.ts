@@ -35,9 +35,16 @@ interface TmdbDetailRaw extends TmdbRawResult {
   number_of_episodes?: number;
   status?: string;
   genres?: { id: number; name: string }[];
+  origin_country?: string[];
+  production_countries?: { iso_3166_1?: string; name?: string }[];
+  created_by?: { id?: number; name: string }[];
+  keywords?: {
+    keywords?: { id: number; name: string }[];
+    results?: { id: number; name: string }[];
+  };
   credits?: {
     cast?: { id: number; name: string; character?: string; profile_path?: string | null }[];
-    crew?: { id: number; name: string; job?: string }[];
+    crew?: { id: number; name: string; job?: string; department?: string }[];
   };
   videos?: {
     results?: {
@@ -251,6 +258,160 @@ function isFutureReleaseDate(dateStr?: string): boolean {
   if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
   const releaseTime = new Date(`${dateStr}T00:00:00Z`).getTime();
   return Number.isFinite(releaseTime) && releaseTime > Date.now() + 24 * 60 * 60 * 1000;
+}
+
+const availabilityCache = new Map<
+  string,
+  {
+    payload: {
+      available: boolean;
+      reason?: 'unreleased' | 'not_found' | 'unavailable' | 'timeout';
+      source?: 'fx-movie' | 'vidlink';
+      type?: string;
+    };
+    expiresAt: number;
+  }
+>();
+
+const DEFAULT_FX_MOVIE_STREAM_URL = 'https://apifxdeveloper-movie.vercel.app';
+
+function getFxMovieStreamBaseUrl(): string {
+  return (process.env.FX_MOVIE_STREAM_URL ?? DEFAULT_FX_MOVIE_STREAM_URL)
+    .trim()
+    .replace(/\/+$/, '');
+}
+
+function buildFxMovieEmbedUrl(opts: {
+  mediaType: 'movie' | 'tv';
+  id: number;
+  season?: number;
+  episode?: number;
+  platform?: string;
+  startAt?: number;
+  lang?: string;
+  sub?: string;
+  title?: string;
+  rating?: string;
+  advisory?: string;
+  userRating?: string | null;
+  autoplay?: boolean;
+  muted?: boolean;
+}): string {
+  const base = getFxMovieStreamBaseUrl();
+  const safeId = encodeURIComponent(String(opts.id));
+  const path =
+    opts.mediaType === 'tv'
+      ? `/embed/tv/${safeId}/${Math.max(1, Math.floor(opts.season ?? 1))}/${Math.max(1, Math.floor(opts.episode ?? 1))}`
+      : `/embed/movie/${safeId}`;
+
+  const rawPlat = (opts.platform ?? 'desktop-web').trim().toLowerCase();
+  const platform =
+    rawPlat === 'mobile' || rawPlat === 'android' || rawPlat === 'ios'
+      ? 'mobile'
+      : rawPlat === 'desktop' || rawPlat === 'windows' || rawPlat === 'electron'
+        ? 'desktop'
+        : 'desktop-web';
+
+  const params = new URLSearchParams();
+  params.set('platform', platform);
+  params.set('lang', (opts.lang ?? 'id').toLowerCase().startsWith('en') ? 'en' : 'id');
+  params.set('autoplay', opts.autoplay === false ? '0' : '1');
+  params.set('muted', opts.muted ? '1' : '0');
+
+  if (typeof opts.startAt === 'number' && Number.isFinite(opts.startAt) && opts.startAt >= 3) {
+    params.set('t', String(Math.floor(opts.startAt)));
+  }
+  if (opts.sub) params.set('sub', opts.sub);
+  if (opts.title) params.set('title', opts.title);
+  if (opts.rating) params.set('rating', opts.rating);
+  if (opts.advisory) params.set('advisory', opts.advisory);
+  if (opts.userRating && ['dislike', 'like', 'love'].includes(opts.userRating)) {
+    params.set('userRating', opts.userRating);
+  }
+
+  return `${base}${path}?${params.toString()}`;
+}
+
+async function checkStreamAvailability(
+  mediaType: 'movie' | 'tv',
+  id: number,
+  options: { season?: number; episode?: number; releaseDate?: string } = {},
+): Promise<{
+  available: boolean;
+  reason?: 'unreleased' | 'not_found' | 'unavailable' | 'timeout';
+  source?: 'fx-movie' | 'vidlink';
+  type?: string;
+}> {
+  if (isFutureReleaseDate(options.releaseDate)) {
+    return { available: false, reason: 'unreleased' };
+  }
+
+  const season = options.season && options.season > 0 ? options.season : 1;
+  const episode = options.episode && options.episode > 0 ? options.episode : 1;
+  const cacheKey = mediaType === 'tv' ? `tv:${id}:${season}:${episode}` : `movie:${id}`;
+  const cached = availabilityCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return cached.payload;
+  }
+
+  const streamBase = getFxMovieStreamBaseUrl();
+  if (streamBase) {
+    const checkUrl =
+      mediaType === 'tv'
+        ? `${streamBase}/api?id=${id}&s=${season}&e=${episode}&check=1`
+        : `${streamBase}/api?id=${id}&check=1`;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const res = await fetch(checkUrl, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: { Accept: 'application/json' },
+      });
+      if (res.status === 404) {
+        const payload = { available: false, reason: 'not_found' as const, source: 'fx-movie' as const };
+        availabilityCache.set(cacheKey, { payload, expiresAt: Date.now() + 5 * 60 * 1000 });
+        return payload;
+      }
+      if (res.ok) {
+        const data = (await res.json()) as {
+          available?: boolean;
+          reason?: string;
+          type?: string;
+        };
+        const available = Boolean(data.available);
+        const payload = available
+          ? { available: true, source: 'fx-movie' as const, ...(data.type ? { type: data.type } : {}) }
+          : {
+              available: false,
+              reason: (data.reason === 'not_found' ? 'not_found' : 'unavailable') as
+                | 'not_found'
+                | 'unavailable',
+              source: 'fx-movie' as const,
+            };
+        availabilityCache.set(cacheKey, {
+          payload,
+          expiresAt: Date.now() + (available ? 10 : 5) * 60 * 1000,
+        });
+        return payload;
+      }
+      return { available: false, reason: 'unavailable', source: 'fx-movie' };
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      return { available: true, reason: isTimeout ? 'timeout' : undefined, source: 'fx-movie' };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  const fallback = await checkVidlinkAvailable(mediaType, id, options.releaseDate);
+  const payload = { ...fallback, source: 'vidlink' as const };
+  availabilityCache.set(cacheKey, {
+    payload,
+    expiresAt: Date.now() + (payload.available ? 10 : 5) * 60 * 1000,
+  });
+  return payload;
 }
 
 async function checkVidlinkAvailable(
@@ -1200,17 +1361,169 @@ movies.get('/search', async (c) => {
   }
 });
 
+// GET /api/v1/movies/stream-config — Sumber tunggal URL embed server (api-fx-movie)
+movies.get('/stream-config', (c) => {
+  const streamBaseUrl = getFxMovieStreamBaseUrl();
+  let streamOrigin = streamBaseUrl;
+  try {
+    streamOrigin = new URL(streamBaseUrl).origin;
+  } catch {
+    // Biarkan default string
+  }
+  return ok(c, {
+    streamBaseUrl,
+    streamOrigin,
+    embedMoviePattern: `${streamBaseUrl}/embed/movie/{id}`,
+    embedTvPattern: `${streamBaseUrl}/embed/tv/{id}/{season}/{episode}`,
+    availabilityEndpoint: '/movies/availability/{type}/{id}',
+    downloadPlanEndpoint: '/movies/download-plan/{type}/{id}',
+  });
+});
+
+// GET /api/v1/movies/embed-url/:type/:id — Kembalikan URL embed resmi dari backend
+movies.get('/embed-url/:type/:id', (c) => {
+  const typeParam = c.req.param('type');
+  const idParam = Number(c.req.param('id'));
+  if ((typeParam !== 'movie' && typeParam !== 'tv') || !Number.isInteger(idParam) || idParam <= 0) {
+    return fail(c, 422, 'VALIDATION_ERROR', 'Tipe atau ID tayangan tidak valid.');
+  }
+
+  const season = Number(c.req.query('season') ?? c.req.query('s') ?? 1);
+  const episode = Number(c.req.query('episode') ?? c.req.query('e') ?? 1);
+  const startAt = Number(c.req.query('t') ?? c.req.query('startAt') ?? 0);
+  const platform = c.req.query('platform') ?? 'desktop-web';
+  const lang = c.req.query('lang') ?? 'id';
+  const sub = c.req.query('sub') ?? undefined;
+  const title = c.req.query('title') ?? undefined;
+  const rating = c.req.query('rating') ?? undefined;
+  const advisory = c.req.query('advisory') ?? undefined;
+  const userRating = c.req.query('userRating') ?? undefined;
+  const autoplay = c.req.query('autoplay') !== '0' && c.req.query('autoplay') !== 'false';
+  const muted = c.req.query('muted') === '1' || c.req.query('muted') === 'true';
+
+  const streamBaseUrl = getFxMovieStreamBaseUrl();
+  const embedUrl = buildFxMovieEmbedUrl({
+    mediaType: typeParam,
+    id: idParam,
+    season: Number.isInteger(season) && season > 0 ? season : 1,
+    episode: Number.isInteger(episode) && episode > 0 ? episode : 1,
+    platform,
+    startAt: Number.isFinite(startAt) && startAt > 0 ? startAt : undefined,
+    lang,
+    sub,
+    title,
+    rating,
+    advisory,
+    userRating,
+    autoplay,
+    muted,
+  });
+
+  let streamOrigin = streamBaseUrl;
+  try {
+    streamOrigin = new URL(streamBaseUrl).origin;
+  } catch {
+    // Abaikan
+  }
+
+  return ok(c, {
+    embedUrl,
+    streamBaseUrl,
+    streamOrigin,
+    platform,
+  });
+});
+
+// GET /api/v1/movies/download-plan/:type/:id — Proxy request download offline (diblokir untuk web!)
+movies.get('/download-plan/:type/:id', async (c) => {
+  const typeParam = c.req.param('type');
+  const idParam = Number(c.req.param('id'));
+  if ((typeParam !== 'movie' && typeParam !== 'tv') || !Number.isInteger(idParam) || idParam <= 0) {
+    return fail(c, 422, 'VALIDATION_ERROR', 'Tipe atau ID tayangan tidak valid.');
+  }
+
+  const rawPlatform = (
+    c.req.query('platform') ??
+    c.req.header('x-fx-platform') ??
+    ''
+  )
+    .trim()
+    .toLowerCase();
+
+  const normalizedPlatform =
+    rawPlatform === 'mobile' || rawPlatform === 'android' || rawPlatform === 'ios'
+      ? 'mobile'
+      : rawPlatform === 'desktop' || rawPlatform === 'windows' || rawPlatform === 'electron'
+        ? 'desktop'
+        : null;
+
+  if (!normalizedPlatform) {
+    return fail(
+      c,
+      403,
+      'DOWNLOAD_NOT_SUPPORTED_ON_WEB',
+      'Fitur unduhan offline hanya tersedia di aplikasi FX Movie Desktop dan Android/Mobile.',
+    );
+  }
+
+  const season = Number(c.req.query('season') ?? c.req.query('s') ?? 1);
+  const episode = Number(c.req.query('episode') ?? c.req.query('e') ?? 1);
+  const quality = (c.req.query('quality') ?? '720p').trim();
+  const lang = (c.req.query('lang') ?? 'id').trim();
+  const streamBaseUrl = getFxMovieStreamBaseUrl();
+
+  const qs = new URLSearchParams({
+    id: String(idParam),
+    platform: normalizedPlatform,
+    quality,
+    lang,
+  });
+  if (typeParam === 'tv') {
+    qs.set('s', String(Number.isInteger(season) && season > 0 ? season : 1));
+    qs.set('e', String(Number.isInteger(episode) && episode > 0 ? episode : 1));
+  }
+
+  try {
+    const res = await fetch(`${streamBaseUrl}/api/download?${qs.toString()}`, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'x-fx-platform': normalizedPlatform,
+      },
+    });
+    const data = (await res.json()) as Record<string, unknown>;
+    if (!res.ok) {
+      return fail(
+        c,
+        res.status as 400 | 403 | 404 | 422 | 500 | 502,
+        String(data.code || 'DOWNLOAD_PLAN_FAILED'),
+        String(data.error || 'Gagal menyiapkan data unduhan.'),
+      );
+    }
+    return ok(c, { streamBaseUrl, ...data });
+  } catch (err) {
+    console.error('[DownloadPlanProxyError]', err);
+    return fail(c, 502, 'STREAM_SERVER_ERROR', 'Tidak dapat menghubungi server streaming.');
+  }
+});
+
 // GET /api/v1/movies/availability/:type/:id
 movies.get('/availability/:type/:id', async (c) => {
   const typeParam = c.req.param('type');
   const idParam = Number(c.req.param('id'));
   const releaseDate = c.req.query('releaseDate');
+  const seasonParam = Number(c.req.query('season') ?? c.req.query('s') ?? 1);
+  const episodeParam = Number(c.req.query('episode') ?? c.req.query('e') ?? 1);
 
   if ((typeParam !== 'movie' && typeParam !== 'tv') || !Number.isInteger(idParam) || idParam <= 0) {
     return fail(c, 422, 'VALIDATION_ERROR', 'Tipe atau ID tayangan tidak valid.');
   }
 
-  const status = await checkVidlinkAvailable(typeParam, idParam, releaseDate);
+  const status = await checkStreamAvailability(typeParam, idParam, {
+    releaseDate,
+    season: Number.isInteger(seasonParam) && seasonParam > 0 ? seasonParam : 1,
+    episode: Number.isInteger(episodeParam) && episodeParam > 0 ? episodeParam : 1,
+  });
   return ok(c, status);
 });
 
@@ -1255,6 +1568,233 @@ movies.get('/tv/:id/season/:season', async (c) => {
   }
 });
 
+function buildCountryOriginLabel(
+  raw: TmdbDetailRaw,
+  lang: 'id-ID' | 'en-US',
+): { codes: string[]; names: string[] } {
+  const isoSet = new Set<string>();
+  const rawCodes = [
+    ...(raw.production_countries ?? []).map((c) => c.iso_3166_1 ?? ''),
+    ...(raw.origin_country ?? []),
+  ];
+  for (const code of rawCodes) {
+    const clean = code.trim().toUpperCase();
+    if (clean.length === 2) isoSet.add(clean);
+  }
+  const codes = [...isoSet].slice(0, 3);
+
+  const shortMapId: Record<string, string> = {
+    US: 'AS',
+    GB: 'Inggris',
+    KR: 'Korea Selatan',
+    JP: 'Jepang',
+    CN: 'Tiongkok',
+    TW: 'Taiwan',
+    HK: 'Hong Kong',
+    TH: 'Thailand',
+    ID: 'Indonesia',
+    FR: 'Prancis',
+    DE: 'Jerman',
+    ES: 'Spanyol',
+    IT: 'Italia',
+    CA: 'Kanada',
+    AU: 'Australia',
+    IN: 'India',
+    MY: 'Malaysia',
+    PH: 'Filipina',
+    SG: 'Singapura',
+    MX: 'Meksiko',
+    BR: 'Brasil',
+  };
+  const shortMapEn: Record<string, string> = {
+    US: 'the US',
+    GB: 'the UK',
+    KR: 'South Korea',
+    JP: 'Japan',
+    CN: 'China',
+    ID: 'Indonesia',
+  };
+
+  let displayNames: Intl.DisplayNames | null = null;
+  try {
+    displayNames = new Intl.DisplayNames([lang === 'en-US' ? 'en' : 'id'], {
+      type: 'region',
+    });
+  } catch {
+    displayNames = null;
+  }
+
+  const names = codes
+    .map((cc) => {
+      if (lang === 'en-US' && shortMapEn[cc]) return shortMapEn[cc];
+      if (lang !== 'en-US' && shortMapId[cc]) return shortMapId[cc];
+      const fallbackProd = raw.production_countries?.find(
+        (c) => (c.iso_3166_1 ?? '').toUpperCase() === cc && c.name?.trim(),
+      )?.name;
+      return displayNames?.of(cc) || fallbackProd || cc;
+    })
+    .filter(Boolean);
+
+  return { codes, names };
+}
+
+function buildContentAdvisory(
+  ageRating: string | undefined,
+  genres: { id: number; name: string }[],
+  keywordNames: string[],
+  lang: 'id-ID' | 'en-US',
+): string {
+  const isEn = lang === 'en-US';
+  const kw = keywordNames.join(' ').toLowerCase();
+  const genreIds = new Set(genres.map((g) => g.id));
+  const rating = (ageRating ?? '13+').toUpperCase();
+
+  const tags: string[] = [];
+  const push = (idText: string, enText: string) => {
+    const val = isEn ? enText : idText;
+    if (!tags.includes(val)) tags.push(val);
+  };
+
+  const isMature = rating === '18+' || rating === '21+' || rating === '16+';
+
+  if (
+    genreIds.has(28) ||
+    genreIds.has(10759) ||
+    genreIds.has(10752) ||
+    genreIds.has(10768) ||
+    /\b(violence|violent|fight|martial|war|battle|gun|kill|murder|assassin|revenge|blood|gore|brutal|torture)\b/.test(kw)
+  ) {
+    push('kekerasan', 'violence');
+  }
+  if (
+    genreIds.has(27) ||
+    /\b(horror|ghost|demon|supernatural|haunted|zombie|monster|slasher|creepy|occult)\b/.test(kw)
+  ) {
+    push('adegan menyeramkan', 'frightening scenes');
+  }
+  if (/\b(gore|blood|slasher|dismemberment|body horror)\b/.test(kw) && isMature) {
+    push('adegan sadis', 'gore');
+  }
+  if (/\b(drug|narcotic|cocaine|heroin|cartel|substance|addiction|smoking)\b/.test(kw)) {
+    push('penggunaan zat terlarang', 'substance use');
+  }
+  if (/\b(suicide|self-harm|self harm|depression)\b/.test(kw)) {
+    push('tema bunuh diri', 'self-harm themes');
+  }
+  if (/\b(erotic|nudity|sexual|affair|seduction|prostitution)\b/.test(kw) && isMature) {
+    push('konten dewasa', 'mature themes');
+  }
+  if (
+    genreIds.has(80) ||
+    genreIds.has(53) ||
+    genreIds.has(9648) ||
+    /\b(crime|mafia|gangster|kidnap|heist|detective|serial killer|corrupt)\b/.test(kw)
+  ) {
+    if (isMature) {
+      push('bahasa kurang pantas', 'coarse language');
+    } else {
+      push('ketegangan ringan', 'mild suspense');
+    }
+  }
+
+  if (tags.length === 0) {
+    if (rating === 'SU' || rating === '7+') {
+      return isEn ? 'suitable for all ages' : 'cocok untuk semua usia';
+    }
+    if (isMature) {
+      return isEn ? 'mature themes, coarse language' : 'tema dewasa, bahasa kurang pantas';
+    }
+    if (rating === '13+' || rating === '15+') {
+      return isEn ? 'mild violence, coarse language' : 'kekerasan ringan, bahasa kurang pantas';
+    }
+    return isEn ? 'mild themes' : 'tema ringan';
+  }
+
+  if (isMature && !tags.some((x) => x.includes('bahasa') || x.includes('language'))) {
+    push('bahasa kurang pantas', 'coarse language');
+  }
+
+  return tags.slice(0, 3).join(', ');
+}
+
+function buildMoodTags(
+  genres: { id: number; name: string }[],
+  keywordNames: string[],
+  lang: 'id-ID' | 'en-US',
+): string[] {
+  const isEn = lang === 'en-US';
+  const kw = keywordNames.join(' ').toLowerCase();
+  const genreIds = new Set(genres.map((g) => g.id));
+  const moods: string[] = [];
+  const push = (idText: string, enText: string) => {
+    const val = isEn ? enText : idText;
+    if (!moods.includes(val) && moods.length < 3) moods.push(val);
+  };
+
+  // Keyword-based nuance first (mirip label editorial Netflix)
+  if (/\b(mind-bending|twist|psychological|time travel|parallel|multiverse)\b/.test(kw)) {
+    push('Memutar otak', 'Mind-bending');
+  }
+  if (/\b(heartwarming|feel-good|friendship|healing|slice of life|wholesome)\b/.test(kw)) {
+    push('Menghangatkan hati', 'Heartfelt');
+  }
+  if (/\b(dark|gritty|dystopia|noir|corrupt|bleak)\b/.test(kw)) {
+    push('Kelam', 'Dark');
+  }
+  if (/\b(suspense|tension|survival|hostage|thriller|chase)\b/.test(kw)) {
+    push('Menegangkan', 'Suspenseful');
+  }
+  if (/\b(witty|satire|parody|buddy|quirky)\b/.test(kw)) {
+    push('Cerdas & jenaka', 'Witty');
+  }
+  if (/\b(superhero|magic|alien|space|myth|wizard|fantasy)\b/.test(kw)) {
+    push('Imajinatif', 'Imaginative');
+  }
+  if (/\b(revenge|heist|spy|conspiracy|assassin)\b/.test(kw)) {
+    push('Penuh intrik', 'Intense');
+  }
+  if (/\b(based on true story|biography|memoir|historical)\b/.test(kw)) {
+    push('Inspiratif', 'Inspiring');
+  }
+  if (/\b(coming of age|youth|high school|teen)\b/.test(kw)) {
+    push('Nostalgia', 'Nostalgic');
+  }
+
+  // Genre-based fallbacks so every title gets 2–3 accurate moods
+  if (genreIds.has(878) || genreIds.has(14) || genreIds.has(10765)) {
+    push('Imajinatif', 'Imaginative');
+  }
+  if (genreIds.has(28) || genreIds.has(12) || genreIds.has(10759)) {
+    push('Menegangkan', 'Exciting');
+  }
+  if (genreIds.has(53) || genreIds.has(80) || genreIds.has(9648)) {
+    push('Penuh teka-teki', 'Suspenseful');
+  }
+  if (genreIds.has(27)) {
+    push('Mencekam', 'Chilling');
+  }
+  if (genreIds.has(10749)) {
+    push('Romantis', 'Romantic');
+  }
+  if (genreIds.has(35)) {
+    push('Ringan & menghibur', 'Feel-good');
+  }
+  if (genreIds.has(18)) {
+    push('Emosional', 'Emotional');
+  }
+  if (genreIds.has(16)) {
+    push('Penuh imajinasi', 'Imaginative');
+  }
+  if (genreIds.has(99) || genreIds.has(36)) {
+    push('Informatif', 'Insightful');
+  }
+  if (genreIds.has(10751)) {
+    push('Ramah keluarga', 'Heartfelt');
+  }
+
+  return moods.slice(0, 3);
+}
+
 // GET /api/v1/movies/:type/:id
 movies.get('/:type/:id', async (c) => {
   const typeParam = c.req.param('type');
@@ -1269,7 +1809,7 @@ movies.get('/:type/:id', async (c) => {
     const extraAppend = typeParam === 'tv' ? 'content_ratings' : 'release_dates';
     const raw = await tmdbRequest<TmdbDetailRaw>(`/${typeParam}/${idParam}`, {
       language: lang,
-      append_to_response: `credits,videos,recommendations,${extraAppend}`,
+      append_to_response: `credits,videos,recommendations,keywords,${extraAppend}`,
     });
 
     let videosRaw = raw.videos?.results ?? [];
@@ -1314,10 +1854,57 @@ movies.get('/:type/:id', async (c) => {
       profilePath: member.profile_path ?? null,
     }));
 
-    const directors = (raw.credits?.crew ?? [])
-      .filter((member) => member.job === 'Director' || member.job === 'Executive Producer')
-      .slice(0, 2)
-      .map((member) => member.name);
+    const crew = raw.credits?.crew ?? [];
+    const strictDirectors = [
+      ...new Set(
+        crew
+          .filter((member) => member.job === 'Director' && member.name?.trim())
+          .map((member) => member.name.trim()),
+      ),
+    ];
+    const creators = [
+      ...new Set(
+        (raw.created_by ?? [])
+          .map((member) => member.name?.trim() ?? '')
+          .filter(Boolean),
+      ),
+    ];
+    const directors = (
+      strictDirectors.length > 0
+        ? strictDirectors
+        : creators.length > 0
+          ? creators
+          : crew
+              .filter((member) => member.job === 'Executive Producer' && member.name?.trim())
+              .map((member) => member.name.trim())
+    ).slice(0, 3);
+
+    const writerJobs = new Set([
+      'Screenplay',
+      'Writer',
+      'Story',
+      'Teleplay',
+      'Novel',
+      'Original Story',
+      'Co-Writer',
+    ]);
+    const crewWriters = crew
+      .filter(
+        (member) =>
+          member.name?.trim() &&
+          (writerJobs.has(member.job ?? '') || member.department === 'Writing'),
+      )
+      .map((member) => member.name.trim());
+    const writers = [
+      ...new Set(crewWriters.length > 0 ? crewWriters : creators),
+    ].slice(0, 4);
+
+    const keywordNames = [
+      ...(raw.keywords?.keywords ?? []),
+      ...(raw.keywords?.results ?? []),
+    ]
+      .map((k) => k.name?.trim() ?? '')
+      .filter(Boolean);
 
     const videos = videosRaw
       .filter((v) => v.site === 'YouTube')
@@ -1354,19 +1941,28 @@ movies.get('/:type/:id', async (c) => {
 
     const availability = await checkVidlinkAvailable(typeParam, idParam, base.releaseDate);
     const contentRating = extractContentRating(typeParam, raw);
+    const { codes: originCodes, names: originCountries } = buildCountryOriginLabel(raw, lang);
+    const genresList = raw.genres ?? [];
+    const contentAdvisory = buildContentAdvisory(contentRating, genresList, keywordNames, lang);
+    const moodTags = buildMoodTags(genresList, keywordNames, lang);
 
     return ok(c, {
       detail: {
         ...base,
+        originCountry: originCodes.length > 0 ? originCodes : base.originCountry,
+        originCountries,
         contentRating,
+        contentAdvisory,
+        moodTags,
         tagline: raw.tagline,
         runtime: raw.runtime ?? null,
         numberOfSeasons: raw.number_of_seasons,
         numberOfEpisodes: raw.number_of_episodes,
         status: raw.status,
-        genres: raw.genres ?? [],
+        genres: genresList,
         cast,
         directors,
+        writers,
         videos,
         seasons,
         recommendations,
