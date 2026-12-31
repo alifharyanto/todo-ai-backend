@@ -44,7 +44,7 @@ export const INFORMATION_APP: BackendAppInfoConfig = {
   tagline: 'Streaming film, serial & anime',
   description: 'Pengalaman menonton film, serial, dan anime bergaya bioskop langsung dari FX Developer.',
   developer: 'FX Developer',
-  version: '4.0.0',
+  version: '4.1.0',
   buildNumber: 'build.fxmovie.31.1226',
   buildType: 'com.fxmovie.android',
   contactEmail: 'fxdevelopers12@gmail.com',
