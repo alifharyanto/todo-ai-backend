@@ -77,6 +77,16 @@ async function ensureSchema(): Promise<void> {
         )
       `;
       await sql`
+        CREATE TABLE IF NOT EXISTS fx_link_pair_requests (
+          id TEXT PRIMARY KEY,
+          requester_device_id TEXT NOT NULL REFERENCES fx_link_devices(id) ON DELETE CASCADE,
+          target_device_id TEXT NOT NULL REFERENCES fx_link_devices(id) ON DELETE CASCADE,
+          status TEXT NOT NULL DEFAULT 'pending',
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          responded_at TIMESTAMPTZ
+        )
+      `;
+      await sql`
         CREATE INDEX IF NOT EXISTS idx_fx_link_devices_pair_code
         ON fx_link_devices (pair_code)
         WHERE pair_code IS NOT NULL
@@ -241,25 +251,44 @@ router.post('/pair', async (c) => {
   }
 
   const [a, b] = canonicalPair(me.id, target.id);
-  const pairId = `${a}:${b}`;
-  await sql`
-    INSERT INTO fx_link_pairs (id, device_a_id, device_b_id)
-    VALUES (${pairId}, ${a}, ${b})
-    ON CONFLICT (device_a_id, device_b_id) DO NOTHING
+  const existingPair = await sql`
+    SELECT id FROM fx_link_pairs
+    WHERE device_a_id = ${a} AND device_b_id = ${b}
+    LIMIT 1
   `;
 
-  // Rotasi kode pairing target setelah berhasil agar aman (one-time code)
+  if (existingPair.length > 0) {
+    const lastSeenIso = toIsoString(target.last_seen_at);
+    const isOnline = lastSeenIso ? Date.now() - new Date(lastSeenIso).getTime() <= ONLINE_WINDOW_MS : false;
+    return ok(c, {
+      status: 'already_paired',
+      pairedDevice: {
+        id: target.id,
+        deviceName: target.device_name,
+        platform: target.platform,
+        osInfo: target.os_info,
+        isOnline,
+        status: target.status_json ?? {},
+        location: target.location_json ?? {},
+        lastSeenAt: lastSeenIso,
+      },
+    });
+  }
+
+  // Buat permintaan persetujuan pairing — target wajib konfirmasi + verifikasi PIN perangkat
+  const requestId = crypto.randomUUID();
   await sql`
-    UPDATE fx_link_devices
-    SET pair_code = NULL, pair_code_expires_at = NULL
-    WHERE id = ${target.id}
+    INSERT INTO fx_link_pair_requests (id, requester_device_id, target_device_id, status)
+    VALUES (${requestId}, ${me.id}, ${target.id}, 'pending')
   `;
 
   const lastSeenIso = toIsoString(target.last_seen_at);
   const isOnline = lastSeenIso ? Date.now() - new Date(lastSeenIso).getTime() <= ONLINE_WINDOW_MS : false;
 
   return ok(c, {
-    pairedDevice: {
+    status: 'pending_approval',
+    requestId,
+    targetDevice: {
       id: target.id,
       deviceName: target.device_name,
       platform: target.platform,
@@ -269,6 +298,92 @@ router.post('/pair', async (c) => {
       location: target.location_json ?? {},
       lastSeenAt: lastSeenIso,
     },
+  });
+});
+
+router.post('/pair-requests/:requestId/respond', async (c) => {
+  const me = await authenticateDevice(c);
+  if (!me) return fail(c, 401, 'UNAUTHORIZED', 'Kredensial perangkat tidak valid.');
+
+  const requestId = c.req.param('requestId');
+  const body = await c.req.json().catch(() => null);
+  const parsed = z.object({ decision: z.enum(['approve', 'reject']) }).safeParse(body);
+  if (!parsed.success) {
+    return fail(c, 400, 'INVALID_DECISION', 'Pilihan harus approve atau reject.');
+  }
+
+  const rows = await sql`
+    SELECT id, requester_device_id, target_device_id, status
+    FROM fx_link_pair_requests
+    WHERE id = ${requestId} AND target_device_id = ${me.id} AND status = 'pending'
+    LIMIT 1
+  `;
+  if (!rows.length) {
+    return fail(c, 404, 'REQUEST_NOT_FOUND', 'Permintaan pairing tidak ditemukan atau sudah diproses.');
+  }
+
+  const reqRow = rows[0] as { id: string; requester_device_id: string; target_device_id: string };
+  const nextStatus = parsed.data.decision === 'approve' ? 'approved' : 'rejected';
+
+  await sql`
+    UPDATE fx_link_pair_requests
+    SET status = ${nextStatus}, responded_at = NOW()
+    WHERE id = ${reqRow.id}
+  `;
+
+  if (nextStatus === 'approved') {
+    const [a, b] = canonicalPair(reqRow.requester_device_id, reqRow.target_device_id);
+    await sql`
+      INSERT INTO fx_link_pairs (id, device_a_id, device_b_id)
+      VALUES (${`${a}:${b}`}, ${a}, ${b})
+      ON CONFLICT (device_a_id, device_b_id) DO NOTHING
+    `;
+    await sql`
+      UPDATE fx_link_devices
+      SET pair_code = NULL, pair_code_expires_at = NULL
+      WHERE id = ${me.id}
+    `;
+  }
+
+  return ok(c, { requestId: reqRow.id, status: nextStatus });
+});
+
+router.get('/pair-requests/outgoing', async (c) => {
+  const me = await authenticateDevice(c);
+  if (!me) return fail(c, 401, 'UNAUTHORIZED', 'Kredensial perangkat tidak valid.');
+
+  const rows = await sql`
+    SELECT r.id, r.target_device_id, d.device_name AS target_device_name, d.platform AS target_platform, d.os_info AS target_os_info, r.status, r.created_at, r.responded_at
+    FROM fx_link_pair_requests r
+    JOIN fx_link_devices d ON d.id = r.target_device_id
+    WHERE r.requester_device_id = ${me.id}
+    ORDER BY r.created_at DESC
+    LIMIT 10
+  `;
+
+  return ok(c, {
+    requests: rows.map((r) => {
+      const row = r as {
+        id: string;
+        target_device_id: string;
+        target_device_name: string;
+        target_platform: string;
+        target_os_info: string;
+        status: string;
+        created_at: string | Date;
+        responded_at: string | Date | null;
+      };
+      return {
+        id: row.id,
+        targetDeviceId: row.target_device_id,
+        targetDeviceName: row.target_device_name,
+        targetPlatform: row.target_platform,
+        targetOsInfo: row.target_os_info,
+        status: row.status,
+        createdAt: toIsoString(row.created_at),
+        respondedAt: toIsoString(row.responded_at),
+      };
+    }),
   });
 });
 
@@ -412,7 +527,35 @@ router.post('/heartbeat', async (c) => {
     };
   });
 
-  return ok(c, { serverTime: new Date().toISOString(), commands });
+  const pairReqRows = await sql`
+    SELECT r.id, r.requester_device_id, d.device_name AS requester_device_name, d.platform AS requester_platform, d.os_info AS requester_os_info, r.created_at
+    FROM fx_link_pair_requests r
+    JOIN fx_link_devices d ON d.id = r.requester_device_id
+    WHERE r.target_device_id = ${me.id} AND r.status = 'pending'
+    ORDER BY r.created_at ASC
+    LIMIT 10
+  `;
+
+  const pairRequests = pairReqRows.map((r) => {
+    const row = r as {
+      id: string;
+      requester_device_id: string;
+      requester_device_name: string;
+      requester_platform: string;
+      requester_os_info: string;
+      created_at: string | Date;
+    };
+    return {
+      id: row.id,
+      requesterDeviceId: row.requester_device_id,
+      requesterDeviceName: row.requester_device_name,
+      requesterPlatform: row.requester_platform,
+      requesterOsInfo: row.requester_os_info,
+      createdAt: toIsoString(row.created_at),
+    };
+  });
+
+  return ok(c, { serverTime: new Date().toISOString(), commands, pairRequests });
 });
 
 const sendCommandSchema = z.object({
