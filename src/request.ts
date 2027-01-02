@@ -7,6 +7,7 @@ export const URL_PERMISSIONS: string[] = [
   'http://localhost:3000',
   'http://localhost:3001',
   'http://localhost:5173',
+  'http://localhost:5174',
   'http://localhost:8081',
   'http://localhost:19006',
   'https://fx-developer.vercel.app',
@@ -161,7 +162,7 @@ export const requestGuard: MiddlewareHandler = async (c, next) => {
     c.header('Access-Control-Allow-Origin', normalizedOrigin);
     c.header('Vary', 'Origin');
     c.header('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
-    c.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Client-Key');
+    c.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Client-Key, X-Device-Id, X-Device-Secret');
     c.header('Access-Control-Expose-Headers', 'Retry-After');
     c.header('Access-Control-Max-Age', '86400');
 
